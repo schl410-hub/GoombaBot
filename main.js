@@ -19,15 +19,20 @@ require("../core/router.js");
 // Diagnostic only: never changes the transport used by normal commands.
 GoombaBot.registerCommand("HTTP진단", {
   category: "관리자", adminOnly: true,
-  summary: "403 응답 본문과 중계 헤더 확인",
+  summary: "403 응답 본문과 원본·중계 헤더 확인",
   usage: ["!HTTP진단", "!HTTP진단 헤더비교", "!HTTP진단 원본"],
   execute: function (chat) {
     var mode = String((chat.args || [])[0] || "");
     var origin = mode === "원본";
-    var url = origin ? "https://mabimobi.life/d/api/v1/runes" :
-      String(GoombaBotConfig.apiBase) + String(GoombaBotConfig.endpoints.runes);
-    function render(label, p) {
-      var lines = ["HTTP 진단 2026-12-30-s3-v2.1 / " + label, "URL: " + url];
+    var runesPath = String(GoombaBotConfig.endpoints.runes);
+    // ⚠️ 2026-12-30-s3-v2.2 - apiBase=원본 직접(1순위), apiFallbackBases[0]=중계 Worker(폴백)
+    var originBase = String(GoombaBotConfig.apiBase);
+    var relayBase = (GoombaBotConfig.apiFallbackBases && GoombaBotConfig.apiFallbackBases.length)
+      ? String(GoombaBotConfig.apiFallbackBases[0]) : String(GoombaBotConfig.apiBase);
+    var originUrl = originBase + runesPath;
+    var relayUrl = relayBase + runesPath;
+    function render(label, p, probeUrl) {
+      var lines = ["HTTP 진단 2026-12-30-s3-v2.2 / " + label, "URL: " + (probeUrl || originUrl)];
       var status = (p.status !== null && p.status !== undefined) ? p.status : "(없음)";
       lines.push("HTTP: " + status + (p.via ? " · 경로: " + p.via : ""));
       var keys = ["content-type", "server", "cf-ray", "cf-mitigated", "x-relay-upstream-status", "x-relay-duration-ms"];
@@ -51,11 +56,17 @@ GoombaBot.registerCommand("HTTP진단", {
     for (var k in GoombaBotConfig.httpHeaders) {
       if (GoombaBotConfig.httpHeaders.hasOwnProperty(k)) fullHeaders[k] = GoombaBotConfig.httpHeaders[k];
     }
-    render(origin ? "원본 / 브라우저(Android Chrome) 헤더" : "중계 / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(url, { headers: fullHeaders }));
     if (mode === "헤더비교") {
       // 실기기 403 재현: Cloudflare가 Java 기본 UA(Java/1.8.0_292)를 error code 1010으로 막는다
-      render("중계 / Java 기본 UA (Java/1.8.0_292)", GoombaBot.http.probe(url, { headers: { "User-Agent": "Java/1.8.0_292" } }));
-      render("중계 / 최소 헤더(Android Chrome UA + Accept)", GoombaBot.http.probe(url, { headers: GoombaBotConfig.httpMinimalHeaders }));
+      render("중계 / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(relayUrl, { headers: fullHeaders }), relayUrl);
+      render("중계 / Java 기본 UA (Java/1.8.0_292)", GoombaBot.http.probe(relayUrl, { headers: { "User-Agent": "Java/1.8.0_292" } }), relayUrl);
+      render("중계 / 최소 헤더(Android Chrome UA + Accept)", GoombaBot.http.probe(relayUrl, { headers: GoombaBotConfig.httpMinimalHeaders }), relayUrl);
+    } else if (origin) {
+      render("원본 / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(originUrl, { headers: fullHeaders }), originUrl);
+    } else {
+      // 기본: 실제 봇이 쓰는 순서 그대로 - 1순위 원본 직접 → 2순위 중계 Worker
+      render("원본(1순위) / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(originUrl, { headers: fullHeaders }), originUrl);
+      render("중계(폴백) / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(relayUrl, { headers: fullHeaders }), relayUrl);
     }
   }
 });
@@ -6359,8 +6370,27 @@ GoombaBot.http = (function () {
   }
 
   var callCounts = {};
+  /**
+   * ⚠️ 2026-12-30-s3-v2.2 - 1순위 apiBase(원본 mabimobi.life 직접), 그다음 apiFallbackBases(중계 Worker).
+   * 실기기에서 중계 Worker가 업스트림 403을 받아 원본 직접 호출을 1순위로 두고, 실패하면 중계로 폴백한다.
+   */
+  function apiBases() {
+    var out = [];
+    var i;
+    if (GoombaBotConfig.apiBase) out.push(String(GoombaBotConfig.apiBase));
+    var extra = GoombaBotConfig.apiFallbackBases || [];
+    for (i = 0; i < extra.length; i++) {
+      if (extra[i] && out.join("|").indexOf(String(extra[i])) === -1) out.push(String(extra[i]));
+    }
+    return out;
+  }
   function recordCall(url) {
-    var key = String(url).replace(String(GoombaBotConfig.apiBase), "").split("?")[0];
+    var key = String(url);
+    var bases = apiBases();
+    for (var i = 0; i < bases.length; i++) {
+      if (key.indexOf(bases[i]) === 0) { key = key.substring(bases[i].length); break; }
+    }
+    key = key.split("?")[0];
     callCounts[key] = (callCounts[key] || 0) + 1;
   }
 
@@ -6478,17 +6508,32 @@ GoombaBot.http = (function () {
     }
   }
 
-  /** apiBase(중계 서버) 뒤에 path를 붙여서 요청한다 - 대부분의 기존 코드가 쓰는 방식 */
+  /**
+   * apiBases() 순서(원본 직접 → 중계 Worker)로 path를 붙여 요청한다 - 대부분의 기존 코드가 쓰는 방식.
+   * ⚠️ 2026-12-30-s3-v2.2 - 1순위가 실패(403/타임아웃/파싱오류)하면 다음 베이스로 자동 폴백한다.
+   * 모든 베이스가 실패하면 각 베이스의 오류 문구를 모두 담아 던진다("HTTP 403" 문구가 그대로
+   * 포함되므로 도감 보관본 폴백/진단 표시도 기존과 동일하게 동작).
+   */
   function getJson(path, options) {
-    return getJsonFromUrl(String(GoombaBotConfig.apiBase) + String(path), options);
+    var bases = apiBases();
+    var errors = [];
+    for (var i = 0; i < bases.length; i++) {
+      try {
+        return getJsonFromUrl(bases[i] + String(path), options);
+      } catch (e) {
+        errors.push(describeError(e));
+        GoombaBot.log("[GoombaBot] API 경로 실패 (" + bases[i] + "): " + describeError(e));
+      }
+    }
+    throw new Error("[GoombaBot] HTTP 요청 실패: " + errors.join(" / "));
   }
 
   /**
    * !진단 전용 - 추측이 아니라 실제 응답 구조를 그대로 보여준다.
    * 실패 시에도 상태코드·응답 헤더(X-Relay-* 등)·본문 앞뒤를 돌려준다.
    */
-  function inspect(path, timeoutMs) {
-    var url = String(GoombaBotConfig.apiBase) + String(path);
+  function inspectOnce(base, path, timeoutMs) {
+    var url = String(base) + String(path);
     recordCall(url);
     var res = performRequest(url, timeoutMs || DEFAULT_TIMEOUT_MS, mergeHeaders(null), {});
     if (!res.ok) {
@@ -6535,6 +6580,18 @@ GoombaBot.http = (function () {
     };
   }
 
+  /** ⚠️ 2026-12-30-s3-v2.2 - 원본 직접 → 중계 Worker 순서로 시도하고, 성공한 결과를 돌려준다. 전부 실패하면 첫 실패 결과. */
+  function inspect(path, timeoutMs) {
+    var bases = apiBases();
+    var firstFail = null;
+    for (var i = 0; i < bases.length; i++) {
+      var r = inspectOnce(bases[i], path, timeoutMs);
+      if (r.ok) return r;
+      if (!firstFail) firstFail = r;
+    }
+    return firstFail;
+  }
+
   function extractBodyTextFromText(text) {
     return { text: normalizeBodyText(text), method: "raw-body" };
   }
@@ -6577,8 +6634,8 @@ GoombaBot.http = (function () {
    * ⚠️ 공식공지/이벤트/업데이트(officialnews.js) 전용 - Worker가 base64로 감싼
    * 응답({b64:"..."})을 풀어서 inspect()와 똑같은 형태로 돌려준다.
    */
-  function inspectBase64Wrapped(path, timeoutMs) {
-    var url = String(GoombaBotConfig.apiBase) + String(path);
+  function inspectBase64WrappedOnce(base, path, timeoutMs) {
+    var url = String(base) + String(path);
     recordCall(url);
     var res = performRequest(url, timeoutMs || DEFAULT_TIMEOUT_MS, mergeHeaders(null), {});
     if (!res.ok) {
@@ -6626,6 +6683,18 @@ GoombaBot.http = (function () {
       ok: true, stage: "done", url: url, topType: topType, topKeys: topKeys, arrayCount: arr.length,
       firstItemKeys: firstItemKeys, firstItemTitle: firstItemTitle, debugInfo: debugInfo, via: res.via
     };
+  }
+
+  /** ⚠️ 2026-12-30-s3-v2.2 - 원본 직접 → 중계 Worker 순서로 시도 */
+  function inspectBase64Wrapped(path, timeoutMs) {
+    var bases = apiBases();
+    var firstFail = null;
+    for (var i = 0; i < bases.length; i++) {
+      var r = inspectBase64WrappedOnce(bases[i], path, timeoutMs);
+      if (r.ok) return r;
+      if (!firstFail) firstFail = r;
+    }
+    return firstFail;
   }
 
   /**
@@ -6931,16 +7000,20 @@ var GoombaBotConfig = {
 
   // ⚠️ 매 빌드마다 Claude가 이 값을 새로 바꾼다 - "!버전"으로 확인해서, 실제
   // GitHub에 올라간 코드가 지금 이야기 중인 최신 코드가 맞는지 확실히 구분하기 위함.
-  buildVersion: "2026-12-30-s3-v2.1",
+  buildVersion: "2026-12-30-s3-v2.2",
 
   // ⚠️ 사용자가 확인한 API들이 전부 "/d/api/v1/..." 형태라, 이전 프로젝트에서 확인된
   // mabimobi.life와 같은 사이트로 보고 이 베이스 URL을 사용합니다. 다르다면 이 값만 고치면
   // 전체 API 호출이 전부 맞게 바뀝니다.
-  // ⚠️ 중계 서버(Cloudflare Worker)로 전환됨 - mabimobi.life가 메신저봇R 요청을
-  // 사이트 전체에서 403으로 막고 있어서, 실제 요청은 이 Worker가 대신 보낸다.
-  // Worker가 받은 경로(예: /runes)를 그대로 https://mabimobi.life/d/api/v1 뒤에 붙여서
-  // 전달해주므로, 아래 endpoints 값들은 전혀 안 바꿔도 된다.
-  apiBase: "https://goombabot-relay.schl410.workers.dev",
+  // ⚠️ 2026-12-30-s3-v2.2 - 실기기에서 중계 Worker의 업스트림 403(x-relay-upstream-status: 403,
+  // 본문 "Attention Required! | Cloudflare")이 확인되어, 원본 API(mabimobi.life)를 1순위로
+  // 직접 호출하고 실패하면 중계 Worker로 자동 폴백한다.
+  // 원본 API는 브라우저 UA 헤더(httpHeaders)가 있으면 200을 준다(curl UA/Java UA만 403).
+  // 아래 endpoints 값들은 원본(https://mabimobi.life/d/api/v1/...)과 중계 Worker 모두에서
+  // 동일하게 동작한다.
+  apiBase: "https://mabimobi.life/d/api/v1",
+  // 1순위(apiBase)가 실패(403/타임아웃 등)하면 순서대로 시도하는 예비 베이스
+  apiFallbackBases: ["https://goombabot-relay.schl410.workers.dev"],
 
   endpoints: {
     runes: "/runes",
