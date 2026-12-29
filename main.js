@@ -5363,12 +5363,17 @@ GoombaBot.provider = GoombaBot.provider || {};
     var v = Math.round(Number(p) * 10) / 10;
     return (v === Math.floor(v)) ? String(v) : v.toFixed(1);
   }
-  /** !룬 이름 심플 포맷용 태그: [신규] / [고대] / [원형], 없으면 등급([전설] 등) */
+  /** 시즌2 룬(시즌3 신규·고대·원형 태그가 없는 기존 룬, 데이터 season=2)인지 */
+  function runeIsSeason2(item) {
+    return F.seasonNumber(extractField(item, ["season", "시즌"])) === 2;
+  }
+  /** !룬 이름 심플 포맷용 라벨: [시즌3](신규 장신구) / [시즌3 고대] / [시즌3 원형], 태그 없는 시즌2 룬은 [시즌2], 그 외는 등급([에픽] 등) */
   function runeSimpleTag(item) {
     var tags = runeTagsOf(item);
-    if (tags.indexOf("신규") !== -1) return "신규";
-    if (tags.indexOf("고대") !== -1) return "고대";
-    if (tags.indexOf("원형") !== -1) return "원형";
+    if (tags.indexOf("신규") !== -1) return "시즌3";
+    if (tags.indexOf("고대") !== -1) return "시즌3 고대";
+    if (tags.indexOf("원형") !== -1) return "시즌3 원형";
+    if (runeIsSeason2(item)) return "시즌2";
     return runeGradeOf(item) || "";
   }
   /** 여러 이름이 함께 나올 때 각 룬 블록 첫 줄 제목 */
@@ -5382,10 +5387,11 @@ GoombaBot.provider = GoombaBot.provider || {};
   }
   function runeListSuffix(item) {
     var tags = runeTagsOf(item);
-    if (tags.indexOf("신규") !== -1) return "(신규)";
-    if (tags.indexOf("고대") !== -1) return "(고대)";
+    if (tags.indexOf("신규") !== -1) return "(시즌3)";
+    if (tags.indexOf("고대") !== -1) return "(시즌3 고대)";
+    if (tags.indexOf("원형") !== -1) return "(시즌3 원형)";
     if (runeGradeOf(item) === "신화") return "(신화)";
-    if (tags.indexOf("원형") !== -1 && String(nameOf(item)).indexOf("+") === -1) return "(원형)";
+    if (runeIsSeason2(item)) return "(시즌2)";
     return "";
   }
   function sendRuneChunks(chat, header, bodyLines, limit) {
@@ -5407,7 +5413,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     for (var i = 0; i < words.length && i < 6; i++) names.push(nameOf(words[i]));
     return "\uD83E\uDDE9 룬워드: " + names.join(" · ") + (words.length > 6 ? " 외 " + (words.length - 6) + "개" : "");
   }
-  /** !룬 이름 심플 포맷: 첫 줄 "[고대] - 설명..." 식으로 바로 보여준다 */
+  /** !룬 이름 심플 포맷: 첫 줄 "[시즌3 고대] - 설명..." 식으로 바로 보여준다 */
   function buildSingleRuneLines(item) {
     var lines = [];
     var desc = cleanRuneText(item.description);
@@ -5469,7 +5475,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     for (var i = 0; i < list.length; i++) {
       lines.push((i + 1) + ". " + list[i].job + " — " + list[i].n + " " + runeMergedPctInt(list[i]) + "% (" + list[i].rank + "위)");
     }
-    lines.push("", "자세히 보기: !룬 신규 " + (list.length ? list[0].n : "맹위"));
+    lines.push("", "자세히 보기: !룬 시즌3 " + (list.length ? list[0].n : "맹위"));
     sendRuneChunks(chat, "\uD83C\uDF40 시즌3 신규 장신구 룬 " + list.length + "종", lines, 900);
   }
   function sendTagGuide(chat, tag) {
@@ -5506,11 +5512,39 @@ GoombaBot.provider = GoombaBot.provider || {};
     lines.push("!룬 붕괴+");
     sendRuneChunks(chat, "✨ 원형룬", lines, 900);
   }
+  function sendSeason2RuneGuide(chat) {
+    var all = P.getRunes();
+    var pool = [];
+    for (var i = 0; i < all.length; i++) {
+      if (runeSimpleTag(all[i]) === "시즌2") pool.push(all[i]);
+    }
+    var groups = uniqueRuneGroups(pool);
+    var lines = ["시즌2 룬 " + groups.length + "종 · 기준 " + (RUNE_CLASS.asOf || "2026-12-30"), ""];
+    lines.push("이름을 붙여서 검색해요. 예)");
+    lines.push("!룬 시즌2 대군주");
+    lines.push("!룬 시즌2 붕괴");
+    lines.push("", "※ 시즌3 룬은 !룬 시즌3 · !룬 시즌3 고대 · !룬 시즌3 원형");
+    sendRuneChunks(chat, "\uD83D\uDCDC 시즌2 룬", lines, 900);
+  }
+  /** 태그 필터 매칭: 시즌2는 [시즌2] 라벨이 붙는 룬만, 나머지는 RUNE_CLASS 태그 */
+  function runeMatchesTag(item, tagFilter) {
+    if (tagFilter === "시즌2") return runeSimpleTag(item) === "시즌2";
+    return runeTagsOf(item).indexOf(tagFilter) !== -1;
+  }
   function parseRuneTagToken(tok) {
-    var t = String(tok);
-    if (t === "고대" || t === "고대룬") return "고대";
-    if (t === "원형" || t === "원형룬") return "원형";
+    var t = String(tok).replace(/\s+/g, "");
+    if (t === "고대" || t === "고대룬" || t === "시즌3고대" || t === "시즌3고대룬") return "고대";
+    if (t === "원형" || t === "원형룬" || t === "시즌3원형" || t === "시즌3원형룬") return "원형";
     if (t === "신규" || t === "신규룬" || t === "시즌3") return "신규";
+    if (t === "시즌2" || t === "시즌2룬") return "시즌2";
+    return null;
+  }
+  /** "시즌3 고대" / "시즌3 원형" 처럼 시즌3과 종류가 두 토큰으로 나뉜 라벨 */
+  function parseRuneTagCompound(tok, next) {
+    var t = String(tok).replace(/\s+/g, "");
+    var n = String(next || "").replace(/\s+/g, "");
+    if (t === "시즌3" && (n === "고대" || n === "고대룬")) return { tag: "고대", skip: 1 };
+    if (t === "시즌3" && (n === "원형" || n === "원형룬")) return { tag: "원형", skip: 1 };
     return null;
   }
   function findRuneExact(items, kwNorm) {
@@ -5641,11 +5675,14 @@ GoombaBot.provider = GoombaBot.provider || {};
 
     var tagFilter = null, nameTokens = [];
     for (var ki = 0; ki < tokens.length; ki++) {
+      var comp = parseRuneTagCompound(tokens[ki], (ki + 1 < tokens.length) ? tokens[ki + 1] : "");
+      if (comp && !tagFilter) { tagFilter = comp.tag; ki += comp.skip; continue; }
       var tg = parseRuneTagToken(tokens[ki]);
       if (tg && !tagFilter) tagFilter = tg; else nameTokens.push(tokens[ki]);
     }
     if (tagFilter && !nameTokens.length) {
       if (tagFilter === "신규") sendNewRuneList(chat);
+      else if (tagFilter === "시즌2") sendSeason2RuneGuide(chat);
       else sendTagGuide(chat, tagFilter);
       return;
     }
@@ -5656,7 +5693,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     if (tagFilter) {
       candidates = [];
       for (var ci = 0; ci < pool.length; ci++) {
-        if (runeTagsOf(pool[ci]).indexOf(tagFilter) !== -1) candidates.push(pool[ci]);
+        if (runeMatchesTag(pool[ci], tagFilter)) candidates.push(pool[ci]);
       }
     }
 
@@ -5678,7 +5715,7 @@ GoombaBot.provider = GoombaBot.provider || {};
         if (tagFilter) {
           oldCand = [];
           for (var oi = 0; oi < allSeasons.length; oi++) {
-            if (runeTagsOf(allSeasons[oi]).indexOf(tagFilter) !== -1) oldCand.push(allSeasons[oi]);
+            if (runeMatchesTag(allSeasons[oi], tagFilter)) oldCand.push(allSeasons[oi]);
           }
         }
         matched = findRuneExact(oldCand, kwNorm);
@@ -5722,7 +5759,7 @@ GoombaBot.provider = GoombaBot.provider || {};
   // ---- !룬 ----
   GoombaBot.registerCommand("룬", {
     category: "정보", summary: "룬 검색 (효과·관련 룬워드)", usage: ["!룬 유령용", "!룬 맹위", "!룬 신규", "!룬 도감"],
-    detail: { title: F.emoji.rune + " 룬 검색", examples: ["!룬 유령용", "!룬 맹위", "!룬 죽음", "!룬 신규", "!룬 도감"], features: ["태그 없이 이름만 치면 바로 [고대]/[원형]/[신규] - 설명으로 보여줘요(!룬 유령용 == !룬 유령 용)", "!룬 신규 → 시즌3 신규 장신구 룬 21종 / !룬 고대 · !룬 원형 → 안내와 검색 팁", "장신구 동명 룬은 기본 능력치 최고 1개만, 무기·방어구·엠블럼은 여러 종을 나눠 보여줘요", "이 룬을 쓰는 룬워드까지 한 번에 · !룬 도감으로 시즌별 전체 목록"] },
+    detail: { title: F.emoji.rune + " 룬 검색", examples: ["!룬 유령용", "!룬 맹위", "!룬 죽음", "!룬 신규", "!룬 도감"], features: ["태그 없이 이름만 치면 바로 [시즌3]/[시즌3 고대]/[시즌3 원형]/[시즌2] - 설명으로 보여줘요(!룬 유령용 == !룬 유령 용)", "!룬 신규 → 시즌3 신규 장신구 룬 21종 / !룬 고대 · !룬 원형 · !룬 시즌2 → 안내와 검색 팁", "장신구 동명 룬은 기본 능력치 최고 1개만, 무기·방어구·엠블럼은 여러 종을 나눠 보여줘요", "이 룬을 쓰는 룬워드까지 한 번에 · !룬 도감으로 시즌별 전체 목록"] },
     execute: runeSearchExecute
   });
 
