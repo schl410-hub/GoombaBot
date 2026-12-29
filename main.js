@@ -15,6 +15,63 @@ require("../core/router.js");
 (function () {
   var F = GoombaBot.format;
 
+// Inserted inside the existing admin module; ES5 / MessengerBotR API2.
+// Diagnostic only: never changes the transport used by normal commands.
+GoombaBot.registerCommand("HTTP진단", {
+  category: "관리자", adminOnly: true,
+  summary: "403 응답 본문과 중계 헤더 확인",
+  usage: ["!HTTP진단", "!HTTP진단 헤더비교", "!HTTP진단 원본"],
+  execute: function (chat) {
+    var mode = String((chat.args || [])[0] || "");
+    var origin = mode === "원본";
+    var url = origin ? "https://mabimobi.life/d/api/v1/runes" :
+      String(GoombaBotConfig.apiBase) + String(GoombaBotConfig.endpoints.runes);
+    function probe(label, useHeaders) {
+      var lines = ["HTTP 진단 2026-10-27-1 / " + label, "URL: " + url];
+      try {
+        var connection = Packages.org.jsoup.Jsoup.connect(String(url));
+        connection.timeout(15000);
+        connection.ignoreHttpErrors(true);
+        connection.ignoreContentType(true);
+        connection.followRedirects(false);
+        connection.maxBodySize(8192);
+        if (useHeaders) {
+          for (var key in GoombaBotConfig.httpHeaders) {
+            if (GoombaBotConfig.httpHeaders.hasOwnProperty(key)) {
+              connection.header(String(key), String(GoombaBotConfig.httpHeaders[key]));
+            }
+          }
+        }
+        var response = connection.execute();
+        var status = Number(response.statusCode());
+        var names = ["Content-Type", "Server", "CF-Ray", "CF-Mitigated",
+          "X-Relay-Upstream-Status", "X-Relay-Duration-Ms", "Location", "WWW-Authenticate"];
+        lines.push("HTTP: " + status);
+        for (var i = 0; i < names.length; i++) {
+          var value = response.header(String(names[i]));
+          if (value !== null && String(value) !== "") lines.push(names[i] + ": " + String(value).substring(0, 300));
+        }
+        var upstream = String(response.header("X-Relay-Upstream-Status") || "");
+        if (status === 403 && upstream === "403") {
+          lines.push("판독: 중계 헤더가 원본 HTTP 403을 보고함. Worker 코드/로그와 대조 필요.");
+        } else if (status === 403) {
+          lines.push("판독: 이 URL에서 403 수신. 헤더만으로 Worker/Cloudflare/원본 중 발생 지점 확정 불가.");
+        } else if (status >= 300 && status < 400) {
+          lines.push("판독: 리다이렉트 응답. Location 확인(진단은 자동 이동하지 않음).");
+        }
+        var body = String(response.body());
+        lines.push("본문 앞부분(최대 800자, 읽기 상한 8192바이트):", body.substring(0, 800));
+      } catch (error) {
+        lines.push("진단 실행 실패: " + String(error));
+      }
+      chat.reply(lines.join("\n"));
+    }
+    probe(origin ? "원본 / 기존 봇 헤더" : "중계 / 기존 봇 헤더", true);
+    if (mode === "헤더비교") probe("중계 / jsoup 기본 헤더", false);
+  }
+});
+
+
   GoombaBot.registerCommand("진단", {
     category: "관리자", adminOnly: true, summary: "API 연결 상태 확인 (🟢/🔴)", usage: ["!진단", "!진단 [1~9]"],
     detail: { title: F.emoji.admin + " API 진단", examples: ["!진단", "!진단 1"], features: ["요약: 각 API의 🟢성공/🔴실패를 한눈에", "!진단 [번호]: 최상위 형태/키, 배열 추출 개수, 첫 항목의 실제 필드명까지 노출"] },
@@ -206,12 +263,301 @@ require("../core/router.js");
       chat.reply(F.emoji.admin + " 코드 버전: " + GoombaBotConfig.buildVersion);
     }
   });
+
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+  function formatDT(ms) {
+    var d = new Date(ms);
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+
+  // ⚠️ "어구 알림이 몇 주째 하나도 안 온다"는 문의 진단용 - 어구감시/어구개인알림/
+  // 공식공지/점검알림 전부 Event.TICK(모니터 타이머)에 의존하는데, 그동안 TICK
+  // 자체가 실기기에서 실제로 도는지 확인할 방법이 없었다. maintenance.js의
+  // "틱카운터모니터"가 매초 세는 값을 여기서 그대로 보여준다 - 마지막 틱이 5초
+  // 이상 전이면 TICK이 아예 안 도는 것으로 판단 가능. 어구 관련 저장값도 같이
+  // 보여줘서 "설정 자체가 안 됐는지" vs "설정은 됐는데 타이머가 안 도는지"를 구분한다.
+  GoombaBot.registerCommand("틱진단", {
+    category: "관리자", adminOnly: true, summary: "Event.TICK(모니터 타이머)이 실제로 도는지 + 어구 알림 저장 상태 확인", usage: ["!틱진단"],
+    detail: {
+      title: F.emoji.admin + " 틱 진단",
+      examples: ["!틱진단"],
+      features: [
+        "모니터 타이머(Event.TICK)가 실제로 실행되고 있는지 확인합니다 - 어구/공지/점검 자동알림이 전부 이 타이머에 의존합니다",
+        "어구감시 켜짐 여부, 기준 시각, 개인 알림 대기 건수 등 저장된 상태도 같이 보여줍니다"
+      ]
+    },
+    execute: function (chat) {
+      var now = Date.now();
+      var td = GoombaBot._tickDebug || { count: 0, lastAt: 0 };
+      var sinceLastTick = td.lastAt ? Math.round((now - td.lastAt) / 1000) : null;
+
+      var lines = [];
+      lines.push(F.field("등록된 모니터 수", GoombaBot.monitors.length + "개"));
+      lines.push(F.field("틱 누적 횟수(이번 실행 기준)", td.count + "회"));
+      if (td.lastAt) {
+        lines.push(F.field("마지막 틱", sinceLastTick + "초 전 (" + formatDT(td.lastAt) + ")"));
+        lines.push(F.field("판정", sinceLastTick <= 5
+          ? (F.emoji.green + " 정상 작동중")
+          : (F.emoji.red + " " + sinceLastTick + "초째 멈춤 - Event.TICK이 안 도는 것으로 보임(기기 배터리 최적화/백그라운드 제한 확인 필요)")));
+      } else {
+        lines.push(F.field("판정", F.emoji.red + " 틱이 이번 실행에서 한 번도 기록되지 않음 - Event.TICK이 전혀 안 도는 것으로 보임"));
+      }
+
+      lines.push("", "🕳 어구 저장 상태");
+      var monitorEnabled = GoombaBot.storage.readStale("abyss_monitor_enabled");
+      lines.push(F.field("어구감시(자동알림) 켜짐 여부", monitorEnabled === true ? "켜짐" : (monitorEnabled === false ? "꺼짐" : "설정된 적 없음")));
+      var baseTime = GoombaBot.storage.readStale("abyss_base_time");
+      lines.push(F.field("기준 시각", baseTime ? formatDT(baseTime) : "설정 안 됨"));
+      var alerted = GoombaBot.storage.readStale("abyss_alerted_stages");
+      lines.push(F.field("이번 회차 발송된 단계", (alerted && alerted.sentStages) ? (alerted.sentStages.length ? alerted.sentStages.join(", ") : "없음(아직 하나도 안 보냄)") : "기록 없음"));
+
+      var custom = GoombaBot.storage.readStale("abyss_custom_alerts") || [];
+      var overdue = 0;
+      for (var i = 0; i < custom.length; i++) { if (now >= custom[i].alertAt) overdue++; }
+      lines.push(F.field("개인 알림(!어구 알림) 대기 중", custom.length + "건"));
+      lines.push(F.field("그중 발송 시각이 이미 지났는데 안 지워진 것", overdue + "건" + (overdue > 0 ? " (틱이 안 돌아서 못 지워진 것 - 정상이면 0이어야 함)" : "")));
+
+      chat.reply(F.box(F.emoji.admin + " 틱/어구 진단", lines));
+    }
+  });
 })();
 
 module.exports = { GoombaBot: GoombaBot };
 
 
-},{"../core/api.js":12,"../core/config.js":14,"../core/format.js":15,"../core/router.js":16}],2:[function(require,module,exports){
+
+
+},{"../core/api.js":15,"../core/config.js":17,"../core/format.js":18,"../core/router.js":19}],2:[function(require,module,exports){
+
+/**
+ * commands/bossguide.js
+ * ----------------------
+ * 보스/콘텐츠 공략(!보스, !어비스, !레이드, 각 콘텐츠 공식명+별칭)을 담당하는 완전히
+ * 새로운 파일 - 기존 명령어/모듈은 전혀 건드리지 않는다. src/data/bosses/{category}/*.json을
+ * 읽어서 화면을 만든다.
+ *
+ * ⚠️ 데이터 출처: 사용자가 준 인포그래픽 이미지 원문을 그대로 옮긴 것 - 임의로
+ * 보완/추측하지 않았다.
+ *
+ * 별칭(aliases) 구조 (2026-08-22 개편) - 콘텐츠가 늘어나도 이 파일 코드는 안 건드리고
+ * BOSSES 배열에 { data: require("...json") } 한 줄만 추가하면 공식명+별칭이 자동으로
+ * 명령어로 등록되고 !보스/!어비스/!레이드 메뉴에도 자동 반영된다(요청 반영: "공식명과
+ * 별칭만 등록하면 자동으로 검색되도록").
+ * - 각 데이터 파일의 "name"(공식명, 띄어쓰기 있어도 됨)에서 공백을 제거한 문자열이
+ *   기본(대표) 명령어로 자동 등록되고, "aliases" 배열에 적어둔 별칭들도 전부 같은
+ *   화면으로 연결된다. !보스/!어비스/!레이드 메뉴에는 "name"(공식명)만 표시되고
+ *   별칭은 표시 안 함(요청사항).
+ * - "pending: true"인 데이터는 이름/별칭만 등록된 상태(공략 내용 미확보) - 실행하면
+ *   "공략 준비중" 안내만 나가고, 나중에 실제 공략 내용이 오면 데이터 파일에
+ *   sections/core만 채우고 pending을 지우면 된다(이 파일은 코드 수정 불필요).
+ */
+
+var GoombaBot = require("../core/config.js").GoombaBot;
+require("../core/format.js");
+require("../core/router.js");
+
+var ANCHORAGE = require("../data/bosses/abyss/anchorage.json");
+var CAVE_OF_MADNESS = require("../data/bosses/abyss/cave-of-madness.json");
+var SCATTERED_WATERWAY = require("../data/bosses/abyss/scattered-waterway.json");
+var KARBRAK = require("../data/bosses/raid/karbrak.json");
+
+// 새 콘텐츠 추가 시 여기에 { data: require("...json") } 한 줄만 늘리면 !보스·!어비스·
+// !레이드 메뉴 및 공식명+별칭 명령어가 전부 자동으로 따라온다.
+// 시즌3(2026-12-17 시작 → 12-21 개방) 신규 콘텐츠 - 공략 자료가 아직 없어서
+// 이름만 먼저 등록하고 화면에는 "아직 정리 중이에요"로 안내한다(내용은 지어내지 않음).
+var SEA3_KRAE = { name: "크라테야", aliases: [], category: "raid", categoryLabel: "레이드", icon: "🐉", pending: true };
+var SEA3_SHRINE = { name: "해저에 버려진 신전", aliases: [], category: "abyss", categoryLabel: "어비스", icon: "🌊", pending: true };
+var SEA3_ANCHOR = { name: "환영의 닻", aliases: [], category: "abyss", categoryLabel: "어비스", icon: "⚓", pending: true };
+var SEA3_CRADLE = { name: "진홍의 요람", aliases: [], category: "abyss", categoryLabel: "어비스", icon: "🩸", pending: true };
+var SEA3_AERAKAN = { name: "아에라칸", aliases: [], category: "field", categoryLabel: "필드 보스", icon: "🐲", pending: true };
+
+var BOSSES = [
+  { data: ANCHORAGE },
+  { data: CAVE_OF_MADNESS },
+  { data: SCATTERED_WATERWAY },
+  { data: KARBRAK },
+  { data: SEA3_KRAE },
+  { data: SEA3_SHRINE },
+  { data: SEA3_ANCHOR },
+  { data: SEA3_CRADLE },
+  { data: SEA3_AERAKAN }
+];
+
+var CATEGORY_ORDER = ["abyss", "raid", "field"];
+var CATEGORY_ICON = { abyss: "🌊", raid: "⚔️", field: "🐲" };
+var CATEGORY_LABEL = { abyss: "어비스", raid: "레이드", field: "필드 보스" };
+var CIRCLED_NUMS = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨"];
+
+(function () {
+  var F = GoombaBot.format;
+  var SECTION_LINE = "━━━━━━━━━━━━━━";
+
+  /** 공식명에서 공백 제거한 기본(대표) 명령어 + aliases 배열 = 이 콘텐츠로 연결되는
+   * 모든 명령어 목록(중복 제거, 첫 번째[0]가 대표 명령어로 usage 등에 쓰인다). */
+  /** 화면에 내보내면 안 되는 내부 메모(_note/source/미제공 안내) 줄은 걸러낸다 */
+  function filterInternalLines(list) {
+    var out = [];
+    if (!list) return out;
+    for (var i = 0; i < list.length; i++) {
+      var t = String(list[i] || "");
+      if (/^\s*"?(_note|source)\s*"?\s*:/.test(t)) continue;
+      if (t.indexOf("임의 데이터 생성 안 함") !== -1) continue;
+      if (t.indexOf("인포그래픽 등) 미제공") !== -1) continue;
+      out.push(list[i]);
+    }
+    return out;
+  }
+
+  function bossCommands(boss) {
+    var list = [String(boss.name).replace(/\s+/g, "")];
+    if (boss.aliases) {
+      for (var i = 0; i < boss.aliases.length; i++) {
+        if (list.indexOf(boss.aliases[i]) === -1) list.push(boss.aliases[i]);
+      }
+    }
+    return list;
+  }
+
+  /** 보스/콘텐츠 하나의 공략 화면 - 데이터의 intro/sections/core/footer를 그대로
+   * 순서대로 렌더링한다. 섹션마다 lines는 이미 "• "/이모지 등 표시 형태 그대로 들어있는
+   * 완성된 줄이라 여기선 구분선/제목/경고문 배치만 담당한다(내용 임의 가공 없음). */
+  function renderBoss(boss) {
+    var lines = [boss.icon + " " + boss.name, "[" + boss.categoryLabel + "]"];
+    if (boss.subtitle) lines.push(boss.subtitle);
+    if (boss.intro && boss.intro.length) {
+      lines.push("");
+      lines.push.apply(lines, boss.intro);
+    }
+    lines.push("");
+
+    for (var i = 0; i < boss.sections.length; i++) {
+      var s = boss.sections[i];
+      lines.push(SECTION_LINE);
+      lines.push(s.icon + " " + s.numLabel + " " + s.title);
+      lines.push(SECTION_LINE);
+      lines.push.apply(lines, filterInternalLines(s.lines));
+      if (s.warning) {
+        lines.push("");
+        lines.push("⚠️ " + s.warning);
+      }
+      lines.push("");
+    }
+
+    lines.push(SECTION_LINE);
+    lines.push(boss.core.icon + " " + boss.core.title);
+    lines.push(SECTION_LINE);
+    lines.push.apply(lines, boss.core.lines);
+
+    if (boss.footer && boss.footer.length) {
+      lines.push("");
+      lines.push(SECTION_LINE);
+      lines.push.apply(lines, boss.footer);
+    }
+
+    return lines.join("\n");
+  }
+
+  /** 공략 자료가 아직 없는 콘텐츠(pending:true) - 이름/카테고리/별칭만 등록해두고
+   * 안내 문구만 보여준다. 나중에 데이터 파일에 sections/core를 채우고 pending을
+   * 지우면 renderBoss()가 대신 호출되므로 이 파일은 손댈 필요 없다. */
+  function renderPending(boss) {
+    return [
+      boss.icon + " " + boss.name,
+      "[" + boss.categoryLabel + "]",
+      "",
+      "🚧 아직 정리 중이에요",
+      "공략 자료가 정리되면 여기에서 보여줄게요"
+    ].join("\n");
+  }
+
+  /** !보스 - 카테고리별로 묶어서 보여준다(🌊 어비스 / ⚔️ 레이드). 공식명만 표시. */
+  function renderBossMenu() {
+    var lines = ["🐉 보스 공략", ""];
+    for (var c = 0; c < CATEGORY_ORDER.length; c++) {
+      var cat = CATEGORY_ORDER[c];
+      var inCat = [];
+      for (var b = 0; b < BOSSES.length; b++) {
+        if (BOSSES[b].data.category === cat) inCat.push(BOSSES[b]);
+      }
+      if (!inCat.length) continue;
+      if (lines.length > 2) lines.push("");
+      lines.push(CATEGORY_ICON[cat] + " " + CATEGORY_LABEL[cat]);
+      for (var i = 0; i < inCat.length; i++) {
+        lines.push(inCat[i].data.icon + " " + inCat[i].data.name);
+      }
+    }
+    lines.push("", "사용법", "!어비스", "!레이드");
+    return lines.join("\n");
+  }
+
+  /** !어비스 / !레이드 - 카테고리 하나만 번호 매겨서 보여준다(공식명만 표시, 별칭은
+   * 표시 안 함 - 요청사항). "difficulty" 필드는 확인된 콘텐츠에만 넣으면 표시되고,
+   * 없으면 이름만 나온다(난이도 미확인분 임의 표기 금지). */
+  function renderCategoryMenu(cat) {
+    var lines = [CATEGORY_ICON[cat] + " " + CATEGORY_LABEL[cat] + " 공략", ""];
+    var idx = 0;
+    for (var b = 0; b < BOSSES.length; b++) {
+      if (BOSSES[b].data.category !== cat) continue;
+      var boss = BOSSES[b].data;
+      var num = CIRCLED_NUMS[idx] || (idx + 1) + ".";
+      idx++;
+      lines.push(num + " " + boss.name + (boss.difficulty ? " · " + boss.difficulty : ""));
+    }
+    if (!idx) lines.push("(등록된 콘텐츠가 없습니다)");
+    return lines.join("\n");
+  }
+
+  GoombaBot.registerCommand("보스", {
+    category: "보스", summary: "보스/콘텐츠 공략 목록(어비스/레이드)", usage: ["!보스"],
+    detail: { title: "🐉 보스 공략", examples: ["!보스", "!어비스", "!레이드"], features: ["!보스로 전체 목록, !어비스·!레이드로 카테고리별 목록, 콘텐츠명(또는 별칭)으로 바로 상세 공략을 볼 수 있습니다"] },
+    execute: function (chat) { chat.reply(renderBossMenu()); }
+  });
+
+  GoombaBot.registerCommand("어비스", {
+    category: "보스", summary: "어비스 콘텐츠 목록(공식명)", usage: ["!어비스"],
+    detail: { title: "🌊 어비스 공략", examples: ["!어비스"], features: ["어비스 콘텐츠를 공식 명칭으로 번호 매겨 보여줍니다"] },
+    execute: function (chat) { chat.reply(renderCategoryMenu("abyss")); }
+  });
+
+  GoombaBot.registerCommand("레이드", {
+    category: "보스", summary: "레이드 콘텐츠 목록(공식명)", usage: ["!레이드"],
+    detail: { title: "⚔️ 레이드 공략", examples: ["!레이드"], features: ["레이드 콘텐츠를 공식 명칭으로 번호 매겨 보여줍니다"] },
+    execute: function (chat) { chat.reply(renderCategoryMenu("raid")); }
+  });
+
+  for (var i = 0; i < BOSSES.length; i++) {
+    (function (boss) {
+      var commands = bossCommands(boss.data);
+      var allCommandsText = "";
+      for (var k = 0; k < commands.length; k++) allCommandsText += (k ? ", " : "") + "!" + commands[k];
+
+      for (var c = 0; c < commands.length; c++) {
+        (function (cmdName, isCanonical) {
+          GoombaBot.registerCommand(cmdName, {
+            category: "보스",
+            summary: boss.data.categoryLabel + " " + boss.data.name + " 공략",
+            usage: ["!" + commands[0]],
+            // 별칭 명령어는 !도움 전체 목록에서만 숨김(중복 방지) - "!도움 별칭명"으로
+            // 상세 도움말을 직접 조회하는 것은 그대로 가능(router.js가 hidden 체크 안 함).
+            hidden: !isCanonical,
+            detail: {
+              title: boss.data.icon + " " + boss.data.name,
+              examples: ["!" + commands[0]],
+              features: commands.length > 1
+                ? ["패턴별 대응법과 핵심 요약을 한 번에 보여줍니다", "다음 명령어들은 모두 같은 공략으로 연결됩니다: " + allCommandsText]
+                : ["패턴별 대응법과 핵심 요약을 한 번에 보여줍니다"]
+            },
+            execute: function (chat) { chat.reply(boss.data.pending ? renderPending(boss.data) : renderBoss(boss.data)); }
+          });
+        })(commands[c], c === 0);
+      }
+    })(BOSSES[i]);
+  }
+})();
+
+module.exports = { GoombaBot: GoombaBot };
+
+},{"../core/config.js":17,"../core/format.js":18,"../core/router.js":19,"../data/bosses/abyss/anchorage.json":20,"../data/bosses/abyss/cave-of-madness.json":21,"../data/bosses/abyss/scattered-waterway.json":22,"../data/bosses/raid/karbrak.json":23}],3:[function(require,module,exports){
 
 /**
  * commands/botcontrol.js
@@ -329,7 +675,7 @@ require("../core/router.js");
         "굼바봇 Lv.UP \uD83C\uDF89"
       ].join("\n"));
     } catch (e) {
-      chat.reply(F.emoji.warn + " 업데이트 실패: " + e + "\n(기존 코드는 그대로 유지되니 안심하세요.)");
+      chat.reply(F.emoji.warn + " 업데이트 실패했어요. 기존 코드는 그대로예요\n(" + e + ")");
     }
   }
 
@@ -360,7 +706,9 @@ require("../core/router.js");
 module.exports = { GoombaBot: GoombaBot };
 
 
-},{"../core/api.js":12,"../core/config.js":14,"../core/format.js":15,"../core/router.js":16}],3:[function(require,module,exports){
+
+
+},{"../core/api.js":15,"../core/config.js":17,"../core/format.js":18,"../core/router.js":19}],4:[function(require,module,exports){
 
 /**
  * commands/fun.js
@@ -379,12 +727,12 @@ require("../core/router.js");
 
 var funCommands = {
   "뚠": [
-    "본인은 공주라고 우기는중",
+    "공주",
     "개미는 뚠뚠 오늘도 뚠뚠~",
     "3메다72 (계속 자라는 중)"
   ],
   "공구": [
-    "진짜 공주",
+    "공주",
     "신육공",
     "신씨 실세"
   ],
@@ -394,11 +742,15 @@ var funCommands = {
   "몽": [
     "검술을 했다~ 석궁을 했다~ 추억이 됐다~ 다시 직변했다.",
     "내 사랑은 검술이었지만 다시 석궁.",
+    "비틱으로는 세계 최강.",
+    "비틱으로는 세계 최강.",
     "비틱으로는 세계 최강."
   ],
   "자몽": [
     "검술을 했다~ 석궁을 했다~ 추억이 됐다~ 다시 직변했다.",
     "내 사랑은 검술이었지만 다시 석궁.",
+    "비틱으로는 세계 최강.",
+    "비틱으로는 세계 최강.",
     "비틱으로는 세계 최강."
   ],
   "라마다": [
@@ -413,10 +765,15 @@ var funCommands = {
     "멍충이",
     "딸깍좌"
   ],
+  // ⚠️ 2026-08-27 사용자 요청 - "딸깍좌"가 더 자주 나오게 해달라는 요청으로,
+  // 이 배열에서만 "딸깍좌"를 3번 넣어서 6개 중 3개(50%) 확률로 만듦(기존엔 4개 중
+  // 1개=25%). 다른 원리 없이 그냥 배열에 같은 문구를 더 넣는 방식(!찌는 그대로 둠).
   "찌릿": [
     "신씨",
     "바보",
     "멍충이",
+    "딸깍좌",
+    "딸깍좌",
     "딸깍좌"
   ],
   "오오": [
@@ -449,7 +806,8 @@ var funCommands = {
     "교슷님"
   ],
   "루이": [
-    "루버지 짐덩이들 어비스 버스 태우다 바지적삼 다 적시셨네..."
+    "루버지 짐덩이들 어비스 버스 태우다 바지적삼 다 적시셨네...",
+    "루멘🙏"
   ],
   "굼바": [
     "충성 ^^7"
@@ -512,7 +870,7 @@ var funCommands = {
   }
 
   GoombaBot.registerCommand("굼", {
-    category: "기본", summary: "굼바봇을 호출합니다.", usage: ["!굼"],
+    category: "기본", summary: "굼바봇 불러요", usage: ["!굼"],
     execute: function (chat) {
       var key = "user_stats_" + chat.author.name;
       var stats = GoombaBot.storage.readStale(key) || { goomCallCount: 0 };
@@ -530,7 +888,164 @@ var funCommands = {
 module.exports = { GoombaBot: GoombaBot };
 
 
-},{"../core/cache.js":13,"../core/config.js":14,"../core/format.js":15,"../core/router.js":16}],4:[function(require,module,exports){
+
+
+},{"../core/cache.js":16,"../core/config.js":17,"../core/format.js":18,"../core/router.js":19}],5:[function(require,module,exports){
+
+/**
+ * commands/gathering.js
+ * -----------------------
+ * 데코 제작대 채집 루트(!채집)를 담당하는 완전히 새로운 파일 - 기존 명령어/모듈은
+ * 전혀 건드리지 않는다. src/data/gathering/deco-materials.json을 읽어서 서비스를
+ * 만들고 그 위에 명령어를 붙인다(scroll.js와 같은 구조).
+ *
+ * ⚠️ 데이터 출처: 사용자가 준 "마비노기 모바일 : 데코 제작대를 활용한 채집 루트"
+ * 스크린샷 원문. 글자가 흐려 확실하게 읽히지 않은 재료명은 material을 null로 두고
+ * materialHint(아이콘 생김새 등 확인 가능한 정보)만 남겨뒀다 - 임의로 이름을
+ * 지어내지 않았다(요청 반영). confidence: "confirmed"(확실) / "medium"(글자는
+ * 읽히지만 확신도가 낮음) / "확인 필요"(재료명 자체를 못 읽음).
+ *
+ * ⚠️ 수량은 전부 스크린샷의 "10회 제작" 기준 표시값 그대로(batchSize: 10) - 1회
+ * 제작 시 필요량은 표시 수량 ÷ 10.
+ */
+
+var GoombaBot = require("../core/config.js").GoombaBot;
+require("../core/format.js");
+require("../core/router.js");
+
+var DECO = require("../data/gathering/deco-materials.json");
+
+GoombaBot.provider = GoombaBot.provider || {};
+
+(function () {
+  var CATEGORY_ICON = { "나무류": "🌲", "광석류": "⛏️", "기타": "🧺" };
+  function categoryIcon(cat) { return CATEGORY_ICON[cat] || "📦"; }
+
+  function getCategories() { return DECO.categories; }
+  function findCategory(name) {
+    for (var i = 0; i < DECO.categories.length; i++) {
+      if (DECO.categories[i].category === name) return DECO.categories[i];
+    }
+    return null;
+  }
+
+  // ---- 재료 검색용 - material이 확인된(null이 아닌) 항목만 검색 대상에 올린다 ----
+  var SEARCH_POOL = [];
+  (function buildSearchPool() {
+    for (var c = 0; c < DECO.categories.length; c++) {
+      var cat = DECO.categories[c].category;
+      var boxes = DECO.categories[c].boxes;
+      for (var b = 0; b < boxes.length; b++) {
+        if (boxes[b].material) SEARCH_POOL.push({ category: cat, entry: boxes[b] });
+      }
+    }
+  })();
+
+  function searchMaterial(keyword) {
+    return GoombaBot.search.fuzzyFilter(SEARCH_POOL, keyword, function (item) { return item.entry.material; });
+  }
+
+  GoombaBot.provider.getGatheringCategories = getCategories;
+  GoombaBot.provider.findGatheringCategory = findCategory;
+  GoombaBot.provider.searchGatheringMaterial = searchMaterial;
+})();
+
+(function () {
+  var F = GoombaBot.format;
+  var P = GoombaBot.provider;
+  var SECTION_LINE = "━━━━━━━━━━━━━━";
+  var CATEGORY_ICON = { "나무류": "🌲", "광석류": "⛏️", "기타": "🧺" };
+  function categoryIcon(cat) { return CATEGORY_ICON[cat] || "📦"; }
+
+  /** 박스 하나를 "이름 → 재료 x수량" 한 덩어리로 렌더링. material이 확인 안 된
+   * 항목은 이름 대신 아이콘 생김새 힌트를 보여주고 "(확인 필요)"를 붙인다. */
+  function formatBoxEntry(entry) {
+    var lines = [entry.box];
+    if (entry.material) {
+      var tag = entry.confidence === "confirmed" ? "" : " (확인 필요 – 이름 확신도 낮음)";
+      lines.push("→ " + entry.material + " × " + entry.qtyPer10 + tag);
+    } else {
+      lines.push("→ [확인 필요] " + (entry.materialHint || "이미지 글자가 흐려 재료명 확인 불가") + " × " + entry.qtyPer10);
+    }
+    if (entry.tip) lines.push("💡 " + entry.tip);
+    return lines.join("\n");
+  }
+
+  // ---- 화면 1: 메뉴 ----
+  function replyMenu(chat) {
+    var lines = [];
+    var cats = P.getGatheringCategories();
+    for (var i = 0; i < cats.length; i++) {
+      lines.push(categoryIcon(cats[i].category) + " " + cats[i].category + " (" + cats[i].boxes.length + "개 상자)");
+    }
+    lines.push("", "사용법", "!채집 나무류", "!채집 통나무");
+    lines.push("", "⚠️ " + DECO.note);
+    chat.reply(F.box("🌿 데코 제작대 채집 루트", lines));
+  }
+
+  // ---- 화면 2: 카테고리별 목록 ----
+  function replyCategory(chat, categoryName) {
+    var cat = P.findGatheringCategory(categoryName);
+    if (!cat) { chat.reply(F.emoji.error + " '" + categoryName + "' 분류가 없습니다. (나무류/광석류/기타)"); return; }
+    var lines = [];
+    for (var i = 0; i < cat.boxes.length; i++) {
+      if (i > 0) lines.push("");
+      lines.push(F.circled(i + 1) + " " + formatBoxEntry(cat.boxes[i]));
+    }
+    lines.push("", SECTION_LINE, "⚠️ " + DECO.note);
+    chat.reply(F.box(categoryIcon(cat.category) + " " + cat.category, lines));
+  }
+
+  // ---- 화면 3: 재료 검색 결과 ----
+  function replySearch(chat, keyword) {
+    var results = P.searchGatheringMaterial(keyword);
+    if (results.length === 0) {
+      chat.reply(F.emoji.error + " '" + keyword + "' 검색 결과가 없습니다.\n(아직 이름이 확인되지 않은 재료는 검색이 안 됩니다 - !채집 나무류 등으로 목록을 확인해주세요)");
+      return;
+    }
+    var lines = [];
+    for (var i = 0; i < results.length; i++) {
+      if (i > 0) lines.push("");
+      var r = results[i];
+      lines.push(categoryIcon(r.category) + " " + r.category);
+      lines.push(formatBoxEntry(r.entry));
+    }
+    lines.push("", SECTION_LINE, "⚠️ " + DECO.note);
+    chat.reply(F.box("🔍 재료 검색 결과 (" + results.length + "개)", lines));
+  }
+
+  // ---- !채집 ----
+  GoombaBot.registerCommand("채집", {
+    category: "채집", summary: "데코 제작대 채집 루트 조회(나무류/광석류/기타)", usage: ["!채집", "!채집 나무류", "!채집 통나무"],
+    detail: {
+      title: "🌿 데코 제작대 채집 루트", examples: ["!채집", "!채집 나무류", "!채집 통나무"],
+      features: [
+        "!채집만 치면 나무류/광석류/기타 분류 목록이 나옵니다",
+        "!채집 나무류처럼 분류명을 넣으면 그 분류의 데코 상자별 필요 재료/수량이 나옵니다",
+        "!채집 통나무처럼 재료명(부분검색 가능)을 검색하면 그 재료가 필요한 데코 상자를 보여줍니다",
+        "수량은 전부 데코 상자 10회 제작 기준입니다(1회 필요량은 표시 수량 ÷ 10)",
+        "이미지 글자가 흐려 정확히 확인 안 된 재료는 \"확인 필요\"로 표시됩니다(임의 추측 없음)"
+      ]
+    },
+    execute: function (chat) {
+      var args = chat.args;
+      if (args.length === 0) { replyMenu(chat); return; }
+
+      var first = String(args[0]);
+      if (first === "나무류" || first === "광석류" || first === "기타") {
+        replyCategory(chat, first);
+        return;
+      }
+
+      var keyword = args.join(" ").trim();
+      replySearch(chat, keyword);
+    }
+  });
+})();
+
+module.exports = { GoombaBot: GoombaBot };
+
+},{"../core/config.js":17,"../core/format.js":18,"../core/router.js":19,"../data/gathering/deco-materials.json":27}],6:[function(require,module,exports){
 
 /**
  * commands/homework.js
@@ -594,7 +1109,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     detail: { title: "\uD83D\uDD73 검은 구멍", examples: ["!검구"], features: ["응답에 실제로 들어있는 필드를 전부 자동으로 보여줍니다(필드명이 달라도 안전)"] },
     execute: function (chat) {
       var config = P.getDeepHoleConfig();
-      if (!config) { chat.reply(F.emoji.warn + " 검은 구멍 정보를 가져오지 못했습니다. 운영진에게 !진단 9로 확인을 요청해주세요."); return; }
+      if (!config) { GoombaBot.log("검은 구멍 정보 조회 실패"); chat.reply(F.emoji.warn + " 검은 구멍 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
 
       var isArray = Object.prototype.toString.call(config) === "[object Array]";
       var out = [];
@@ -608,7 +1123,7 @@ GoombaBot.provider = GoombaBot.provider || {};
       } else {
         out = F.renderDetailAll(config, {});
       }
-      if (out.length === 0) { chat.reply(F.emoji.warn + " 검은 구멍 응답에서 표시할 필드를 찾지 못했습니다. !진단 9로 실제 구조를 확인해주세요."); return; }
+      if (out.length === 0) { GoombaBot.log("검은 구멍 응답 구조 확인 필요(표시할 필드 없음)"); chat.reply(F.emoji.warn + " 검은 구멍 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
       chat.reply(F.box("\uD83D\uDD73 검은 구멍", out));
     }
   });
@@ -621,6 +1136,16 @@ GoombaBot.provider = GoombaBot.provider || {};
   function formatDateTime(ms) {
     var d = new Date(ms);
     return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  }
+  /** 받침 판별 조사: 받침 없음/ㄹ이면 "로", 그 외에는 "으로" (예: 20:00로, 14시로, 15시 30분으로) */
+  function josaRo(text) {
+    var txt = String(text || "");
+    var ch = txt.charAt(txt.length - 1);
+    if (!ch) return "로";
+    var code = ch.charCodeAt(0);
+    if (code < 0xAC00 || code > 0xD7A3) return "로";
+    var jong = (code - 0xAC00) % 28;
+    return (jong === 0 || jong === 8) ? "로" : "으로";
   }
   function formatTimeOnly(ms) {
     var d = new Date(ms);
@@ -753,7 +1278,7 @@ GoombaBot.provider = GoombaBot.provider || {};
         var myRoomPending = [];
         for (var pi = 0; pi < myPending.length; pi++) { if (myPending[pi].room === chat.room.name) myRoomPending.push(myPending[pi]); }
         if (myRoomPending.length === 0) {
-          chat.reply(F.emoji.warn + " 이 방에 등록된 어구 알림이 없습니다.");
+          chat.reply(F.emoji.warn + " 이 방에 등록된 어구 알림이 없어요.");
           return;
         }
         var confirmLines = [];
@@ -776,7 +1301,7 @@ GoombaBot.provider = GoombaBot.provider || {};
 
         var baseTimeForAlert = getAbyssBaseTime();
         if (!baseTimeForAlert) {
-          chat.reply(F.emoji.warn + " 아직 기준 시각이 설정되지 않았습니다.\n운영진에게 !어구기준 설정을 요청해주세요.");
+          chat.reply(F.emoji.warn + " 아직 기준 시각이 설정되지 않았어요.\n운영진에게 !어구기준 설정을 요청해 주세요.");
           return;
         }
 
@@ -785,7 +1310,7 @@ GoombaBot.provider = GoombaBot.provider || {};
         var alertAt = nextForAlert - minutes * 60000;
 
         if (alertAt <= nowForAlert) {
-          chat.reply(F.emoji.warn + " 이미 그 시점이 지났습니다. 다음 생성까지 " + formatRemaining(nextForAlert - nowForAlert) + " 남았습니다.");
+          chat.reply(F.emoji.warn + " 이미 그 시점이 지났어요. 다음 생성까지 " + formatRemaining(nextForAlert - nowForAlert) + " 남았어요.");
           return;
         }
 
@@ -808,7 +1333,7 @@ GoombaBot.provider = GoombaBot.provider || {};
 
       var baseTime = getAbyssBaseTime();
       if (!baseTime) {
-        chat.reply(F.emoji.warn + " 아직 기준 시각이 설정되지 않았습니다.\n운영진에게 !어구기준 설정을 요청해주세요.\n(예: !어구기준 2026-07-25 20:00)");
+        chat.reply(F.emoji.warn + " 아직 기준 시각이 설정되지 않았어요.\n운영진에게 !어구기준 설정을 요청해 주세요.\n(예: !어구기준 2026-12-30 06:00)");
         return;
       }
 
@@ -870,7 +1395,7 @@ GoombaBot.provider = GoombaBot.provider || {};
 
   /** "yyyy-mm-dd hh:mm" 형태를 파싱한다(공백 하나로 구분된 하나의 문자열). 실패하면 null. */
   /**
-   * 붙여넣은 텍스트(쿠짱봇/모비라이프 복사 내용 등) 어디에 있든, 맨 처음 나오는
+   * 붙여넣은 텍스트(모비라이프 복사 내용 등) 어디에 있든, 맨 처음 나오는
    * 날짜/시간을 찾아 기준시각으로 쓴다. 두 형태를 지원:
    *   1) "yyyy-mm-dd hh:mm" (기존 그대로, 연/월/일/시/분 전부 명시)
    *   2) "N일 H시 M분" (연/월 없음 - 지금 기준으로 가장 가까운 미래로 추정.
@@ -915,7 +1440,7 @@ GoombaBot.provider = GoombaBot.provider || {};
       }
 
       applyAbyssBaseTime(ms);
-      chat.reply(F.emoji.ok + " 어구 기준 시각을 " + formatDateTime(ms) + "(으)로 설정했습니다. 이후 일정이 이 시각 기준으로 다시 계산됩니다.");
+      chat.reply(F.emoji.ok + " 어구 기준 시각을 " + formatDateTime(ms) + josaRo(formatDateTime(ms)) + " 설정했어요. 이후 일정은 이 시각 기준으로 다시 계산돼요.");
     }
   });
 
@@ -926,7 +1451,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     detail: {
       title: "\uD83D\uDD73 어구 감시", examples: ["!어구감시 시작 2026-07-30 14:00", "!어구감시 켜기", "!어구감시 끄기"],
       features: [
-        "시작: 날짜/시간을 바로 붙이면 즉시 설정+자동알림 시작(!어구감시 시작 2026-07-30 14:00). 날짜 없이 \"시작\"만 치면 물어봅니다(일부 환경에서 이 대화형 방식이 안 걸릴 수 있음 - 그때는 날짜를 바로 붙여서 쓰세요)",
+        "시작: 날짜/시간을 붙이면 바로 설정하고 알림을 시작해요(!어구감시 2026-12-30 06:00). \"시작\"만 치면 봇이 시간을 물어봐요",
         "켜기/끄기: 이미 기준시각이 설정된 상태에서 알림만 껐다 켰다 할 때"
       ]
     },
@@ -943,23 +1468,33 @@ GoombaBot.provider = GoombaBot.provider || {};
         if (dateArg) {
           var msStart = parseAbyssDateTime(dateArg + " " + timeArg);
           if (msStart === null) {
-            chat.reply(F.usageBlock(["!어구감시 시작 2026-07-30 14:00", "!어구감시 시작 (날짜 없이 치면 물어봅니다)"]));
+            chat.reply(F.usageBlock(["!어구감시 시작", "!어구감시 2026-12-30 06:00"]));
             return;
           }
           applyAbyssBaseTime(msStart);
           GoombaBot.storage.write("abyss_monitor_enabled", true);
           var nextStart = computeNextAbyssOccurrence(msStart, Date.now());
-          chat.reply(F.emoji.ok + " 어구 기준 시각을 " + formatDateTime(msStart) + "(으)로 설정하고 자동 알림을 시작했습니다.\n다음 생성: " + formatDateTime(nextStart));
+          chat.reply(F.emoji.ok + " 어구 기준 시각을 " + formatDateTime(msStart) + josaRo(formatDateTime(msStart)) + " 설정하고 자동 알림을 시작했어요.\n다음 생성: " + formatDateTime(nextStart));
           return;
         }
 
         GoombaBot.storage.write("abyss_awaiting_input", { name: chat.author.name, room: chat.room.name, at: Date.now() });
-        chat.reply(F.emoji.calc + " 다음 어구 시간을 입력해주세요.\n(예: 2026-07-25 20:00)\n(또는 !어구감시 시작 2026-07-25 20:00 처럼 바로 붙여 쓰셔도 됩니다)");
+        chat.reply(F.emoji.calc + " 다음 어구 시간을 입력해 주세요.\n예) 2026-12-30 06:00\n(또는 !어구감시 2026-12-30 06:00 처럼 바로 붙여도 돼요)");
         return;
       }
-      if (sub === "켜기") { GoombaBot.storage.write("abyss_monitor_enabled", true); chat.reply(F.emoji.ok + " 어구 자동 알림을 켰습니다."); return; }
-      if (sub === "끄기") { GoombaBot.storage.write("abyss_monitor_enabled", false); chat.reply(F.emoji.ok + " 어구 자동 알림을 껐습니다."); return; }
-      chat.reply(F.usageBlock(["!어구감시 시작 2026-07-30 14:00", "!어구감시 켜기", "!어구감시 끄기"]));
+      if (sub === "켜기") { GoombaBot.storage.write("abyss_monitor_enabled", true); chat.reply(F.emoji.ok + " 어구 자동 알림을 켰어요."); return; }
+      if (sub === "끄기") { GoombaBot.storage.write("abyss_monitor_enabled", false); chat.reply(F.emoji.ok + " 어구 자동 알림을 껐어요."); return; }
+      if (sub) {
+        var msDirect = parseAbyssDateTime(sub + " " + String(chat.args[1] || ""));
+        if (msDirect !== null) {
+          applyAbyssBaseTime(msDirect);
+          GoombaBot.storage.write("abyss_monitor_enabled", true);
+          var nextDirect = computeNextAbyssOccurrence(msDirect, Date.now());
+          chat.reply(F.emoji.ok + " 어구 기준 시각을 " + formatDateTime(msDirect) + josaRo(formatDateTime(msDirect)) + " 설정하고 자동 알림을 시작했어요.\n다음 생성: " + formatDateTime(nextDirect));
+          return;
+        }
+      }
+      chat.reply(F.usageBlock(["!어구감시 시작", "!어구감시 2026-12-30 06:00", "!어구감시 켜기", "!어구감시 끄기"]));
     }
   });
 
@@ -982,7 +1517,7 @@ GoombaBot.provider = GoombaBot.provider || {};
 
     var ms = parseAbyssDateTime(raw);
     if (ms === null) {
-      chat.reply(F.emoji.warn + " 형식을 확인할 수 없습니다. 예) 2026-07-25 20:00");
+      chat.reply(F.emoji.warn + " 형식을 확인할 수 없어요. 예) 2026-12-30 06:00");
       return true; // 형식오류여도 이 메시지는 "어구시간 입력 시도"로 처리(잡담과 안 섞이게)
     }
 
@@ -991,7 +1526,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     GoombaBot.storage.write("abyss_monitor_enabled", true);
 
     var next = computeNextAbyssOccurrence(ms, Date.now());
-    chat.reply(F.emoji.ok + " 어구 기준 시각을 " + formatDateTime(ms) + "(으)로 설정하고 자동 알림을 시작했습니다.\n다음 생성: " + formatDateTime(next));
+    chat.reply(F.emoji.ok + " 어구 기준 시각을 " + formatDateTime(ms) + josaRo(formatDateTime(ms)) + " 설정하고 자동 알림을 시작했어요.\n다음 생성: " + formatDateTime(next));
     return true;
   });
 
@@ -1002,9 +1537,9 @@ GoombaBot.provider = GoombaBot.provider || {};
       detail: { title: F.emoji.warn + " " + label, examples: ["!" + name], features: ["API가 아직 확인되지 않아 추측으로 정보를 만들지 않습니다"] },
       execute: function (chat) {
         chat.reply(F.box(F.emoji.warn + " " + label, [
-          "아직 실제 데이터를 연동하지 못했습니다.",
-          "tracker API 또는 별도 API가 확인되는 대로 채워 넣을 예정입니다.",
-          "(추측으로 정보를 만들지 않습니다.)"
+          "아직 실제 데이터를 연동하지 못했어요.",
+          "API가 확인되는 대로 채워 넣을게요.",
+          "(추측으로 만들지 않아요.)"
         ]));
       }
     });
@@ -1016,18 +1551,20 @@ GoombaBot.provider = GoombaBot.provider || {};
 module.exports = { GoombaBot: GoombaBot };
 
 
-},{"../core/api.js":12,"../core/config.js":14,"../core/format.js":15,"../core/router.js":16}],5:[function(require,module,exports){
 
+
+},{"../core/api.js":15,"../core/config.js":17,"../core/format.js":18,"../core/router.js":19}],7:[function(require,module,exports){
 /**
  * commands/jobguide.js
  * --------------------
- * 직업별 룬 티어 / 스킬 개조 / 세공작 조회. 전부 JSON(src/data/*.json) 기반이라
- * 시즌이 바뀌거나 직업/데이터가 추가돼도 이 파일 코드는 안 건드리고 JSON만
- * 고치면 된다. 스탯/장신구/펫/가이드 이미지는 다음 단계에서 같은 구조에
- * 필드만 추가하면 되도록 만들어뒀다(지금은 미구현 - "추후" 표시).
+ * 직업별 시즌3 추천 룬·세팅 조회(!직업명 + 서브명령) / 스킬 개조 / 세공작 검색.
+ * 전부 JSON(data/rune-tier.json = 시즌3 21직업 데이터, goombabot-s3-jobs-v2) 기반이라
+ * 데이터가 바뀌면 JSON만 고치면 된다.
  *
- * ⚠️ 룬 티어 데이터는 사용자가 올려준 이미지에서 사람이 옮겨적은 것이라, 오탈자가
- * 있을 수 있다 - 발견되면 rune-tier.json만 고치면 된다.
+ * 시즌3 개편(2026-12-30):
+ *   - 종합 카드는 1통 1,000자 이내(실측 643~796자), 상세는 서브명령으로 분리
+ *   - 룬 %는 에린넷 12/30 채용률(동명 룬 합산), 세팅은 위키DB 12/24 + 컨닝 10.05
+ *   - 상세 응답은 900자 넘으면 F.chunkLines로 자동 분할
  */
 
 var GoombaBot = require("../core/config.js").GoombaBot;
@@ -1036,378 +1573,433 @@ require("../core/api.js");
 require("../core/format.js");
 require("../core/router.js");
 
-var RUNE_TIER = require("../data/rune-tier.json");
-var SKILL_REMODEL = require("../data/skill-remodel.json");
-var ENGRAVING = require("../data/engraving.json");
+var JOB_DOC = require("../data/rune-tier.json");
+var JOBS = JOB_DOC["직업"] || JOB_DOC;
 var JOB_ALIASES = require("../data/job-aliases.json");
-
-// 스탯/펫/사이클 - 13개 직업 인포그래픽에서 확인된 내용만 옮겨둔 것.
-// 데이터 없는 직업은 자동으로 해당 섹션이 안 보인다(허용목록 방식과 동일한 원리).
-var JOB_STATS = require("../data/job-stats.json");
-var JOB_PETS = require("../data/job-pets.json");
-var JOB_CYCLES = require("../data/job-cycles.json");
+var JOB_SKILLCARDS = require("../data/job-skillcards.json");
 
 (function () {
   var F = GoombaBot.format;
-  var JOB_NAMES = Object.keys(RUNE_TIER); // 정식 직업명 목록(데이터 기준 - 직업 추가되면 자동 반영)
+  var JOB_NAMES = Object.keys(JOBS);
+  var AS_OF = JOB_DOC.asOf || "2026-12-30";
+  var DETAIL_LIMIT = 900;
 
-  /** 직업 아이콘 - 목록/헤더 표시용. 새 직업이 추가되면 여기에 한 줄만 추가하면 됨. */
+  /** 직업 아이콘 - 목록/헤더 표시용. */
   var JOB_ICONS = {
-    "전사": "⚔", "대검전사": "⚔", "검술사": "\uD83D\uDDE1", "기사": "\uD83D\uDEE1",
+    "전사": "⚔️", "대검전사": "⚔️", "검술사": "\uD83D\uDDE1", "기사": "\uD83D\uDEE1",
     "궁수": "\uD83C\uDFF9", "석궁사수": "\uD83C\uDFAF", "장궁병": "\uD83C\uDFF9",
     "마법사": "\uD83D\uDD2E", "화염술사": "\uD83D\uDD25", "빙결술사": "❄",
     "전격술사": "⚡", "힐러": "\uD83D\uDC9A", "사제": "✝", "수도사": "\uD83D\uDE4F",
-    "암흑술사": "\uD83C\uDF11", "음유시인": "\uD83C\uDFB5", "댄서": "\uD83D\uDC83", "악사": "\uD83C\uDFB6",
-    "도적": "\uD83D\uDDE1", "격투가": "\uD83E\uDD4A", "듀얼블레이드": "⚔"
+    "암흑술사": "\uD83C\uDF11", "음유시인": "\uD83C\uDFB5", "댄서": "\uD83D\uDC83", "악사": "\uD83C\uDFBB",
+    "도적": "\uD83D\uDDE1", "격투가": "\uD83E\uDD4A", "듀얼블레이드": "⚔️"
   };
-  function jobIcon(jobName) { return JOB_ICONS[jobName] || "⚔"; }
+  function jobIcon(jobName) { return JOB_ICONS[jobName] || "⚔️"; }
 
   function resolveJobName(input) {
     var s = String(input).trim();
-    if (RUNE_TIER.hasOwnProperty(s)) return s;
+    if (JOBS.hasOwnProperty(s)) return s;
     if (JOB_ALIASES.hasOwnProperty(s)) return JOB_ALIASES[s];
     return null;
   }
 
-  // ---- 직업 -> 개조번호 리스트 (skill-remodel.json은 번호->직업이라 반대로 뒤집는다) ----
-  // ⚠️ 제보 데이터가 있는 직업은 아래 CODE_TO_REPORTS/TAG 인덱스가 우선이고, 이건 제보가
-  // 아직 없는 직업(향후 추가 대비)을 위한 폴백으로만 남겨둔다.
-  var JOB_TO_CODES = {};
-  (function buildJobToCodes() {
-    for (var code in SKILL_REMODEL) {
-      if (!SKILL_REMODEL.hasOwnProperty(code)) continue;
-      var entries = SKILL_REMODEL[code];
-      for (var i = 0; i < entries.length; i++) {
-        var job = entries[i].job;
-        if (!JOB_TO_CODES[job]) JOB_TO_CODES[job] = [];
-        JOB_TO_CODES[job].push({ code: code, note: entries[i].note });
-      }
-    }
-  })();
+  function rnd(p) { return Math.floor(Number(p) + 0.5); }
 
-  /** 태그 문자열(예: "강타/보조 쿨") 안에 검색어가 포함되는지로 대충 판단 - "강타"/"보조"/"이동" 등 짧은 키워드는 이걸로 충분히 잡힌다. */
-  function findJobsByEngravingTag(tag) {
-    var results = [];
-    for (var job in ENGRAVING) {
-      if (!ENGRAVING.hasOwnProperty(job)) continue;
-      var tags = ENGRAVING[job];
-      for (var i = 0; i < tags.length; i++) {
-        if (tags[i].indexOf(tag) !== -1) { results.push(job); break; }
-      }
-    }
-    return results;
+  function fmtPct(p) {
+    var v = Math.round(Number(p) * 10) / 10;
+    return (v === Math.floor(v)) ? String(v) : v.toFixed(1);
   }
 
-  // ⚠️ 요청 반영 - "!직업명"과 "!개조"/"!세공"이 서로 다른 자료를 참고하면 혼란스럽다는
-  // 지적을 받아서, 이제 "제보의 영역"(rune-tier.json의 각 직업 .제보 배열)을 개조/세공
-  // 검색의 단일 출처로 통일한다. 개조코드→직업들, 세공태그→직업들 역인덱스를 여기서
-  // 미리 만들어둔다(직업당 조합이 여러 개일 수 있어서 코드/태그 하나가 여러 조합에
-  // 걸쳐 나올 수 있음 - 전부 따로 보여준다).
-  var CODE_TO_REPORTS = {}; // 개조코드 -> [{job, 조합, 세공, 비고}]
-  var ALL_REPORTS = [];     // 세공 태그 검색용 - {job, 조합, 세공, 비고} 전부
-  (function buildReportIndexes() {
-    for (var job in RUNE_TIER) {
-      if (!RUNE_TIER.hasOwnProperty(job)) continue;
-      var reports = RUNE_TIER[job].제보;
-      if (!reports) continue;
-      for (var i = 0; i < reports.length; i++) {
-        var r = reports[i];
-        var entry = { job: job, 조합: r.조합, 세공: r.세공, 비고: r.비고 };
-        ALL_REPORTS.push(entry);
-        if (r.개조) {
-          if (!CODE_TO_REPORTS[r.개조]) CODE_TO_REPORTS[r.개조] = [];
-          CODE_TO_REPORTS[r.개조].push(entry);
-        }
-      }
-    }
-  })();
+  var GRADE_ICON = { "일반": "⬜", "고급": "\uD83D\uDFE9", "희귀": "\uD83D\uDFE6", "영웅": "\uD83D\uDFEA", "전설": "\uD83D\uDFE8", "신화": "\uD83D\uDFE7" };
 
-  /** 세공 태그(부분일치)로 제보 항목 검색 - 직업/조합/비고까지 같이 돌려준다 */
-  function findReportsByEngravingTag(tag) {
-    var results = [];
-    for (var i = 0; i < ALL_REPORTS.length; i++) {
-      var r = ALL_REPORTS[i];
-      if (!r.세공) continue;
-      for (var t = 0; t < r.세공.length; t++) {
-        if (r.세공[t].indexOf(tag) !== -1) { results.push(r); break; }
-      }
-    }
-    return results;
+  /** 룬 이름 옆 태그: 신규 > 고대 > 신화 (원형은 이름에 +가 붙어 있어 따로 안 붙인다) */
+  function tagText(it) {
+    var tags = it.tags || [];
+    if (tags.indexOf("신규") !== -1) return "(신규)";
+    if (tags.indexOf("고대") !== -1) return "(고대)";
+    if (it.grade === "신화") return "(신화)";
+    return "";
   }
 
-  /** 룬 이름(공백 무시 비교)으로 어떤 직업의 어떤 부위(무기/엠블럼/장신구/방어구)에 몇 순위로 있는지 전부 찾는다. */
-  function findRuneUsage(runeName) {
-    var norm = String(runeName).replace(/\s+/g, "");
-    var results = [];
-    for (var job in RUNE_TIER) {
-      if (!RUNE_TIER.hasOwnProperty(job)) continue;
-      var categories = RUNE_TIER[job];
-      for (var cat in categories) {
-        if (!categories.hasOwnProperty(cat)) continue;
-        var list = categories[cat];
-        for (var i = 0; i < list.length; i++) {
-          if (list[i].replace(/\s+/g, "") === norm) {
-            results.push({ job: job, category: cat, rank: i + 1, name: list[i] });
-          }
-        }
-      }
+  function shortItem(it) {
+    if (!it) return "";
+    return it.name + tagText(it) + " " + rnd(it.pct);
+  }
+
+  function slotLine(jobName, slot, maxN, minRounded) {
+    var list = (JOBS[jobName][slot] && JOBS[jobName][slot].merged) || [];
+    var parts = [], picked = [];
+    for (var i = 0; i < list.length; i++) {
+      if (minRounded !== null && minRounded !== undefined && rnd(list[i].pct) < minRounded) continue;
+      parts.push(shortItem(list[i]));
+      picked.push(list[i]);
+      if (parts.length >= maxN) break;
     }
-    return results;
+    return { text: parts.join(" · "), picked: picked };
   }
 
-  var CIRCLED_FOR_LIST = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩"];
-  function circledMark(index) { return CIRCLED_FOR_LIST[index] || (index + 1) + "."; }
+  function statusLabel(s) {
+    if (s === "검증") return "검증";
+    if (s === "참고(미확인)") return "참고(미확인)";
+    return s || "확인 중";
+  }
 
-  /** 개조 목록 - "① 135\nnote" 처럼 번호+코드, 그 아래 줄에 노트(있으면) */
-  function formatRemodelList(codes) {
-    var lines = [];
-    for (var i = 0; i < codes.length; i++) {
-      lines.push(circledMark(i) + " " + codes[i].code);
-      if (codes[i].note) lines.push(codes[i].note);
+  function trimDot(s) { return String(s || "").replace(/[.\s]+$/, ""); }
+
+  function clip(s, max) {
+    s = String(s || "").replace(/\s+/g, " ").trim();
+    if (s.length <= max) return s;
+    return s.substring(0, max - 1) + "…";
+  }
+
+  function remodelShort(w) {
+    var t = String((w.skill_remodel && w.skill_remodel.text) || "").replace(/[.,\s]+$/, "").trim();
+    if (!t) return "확인 중";
+    return t.replace(/(\d)\(/g, "$1 (");
+  }
+
+  function engraveShort(w) {
+    var t = String((w.engraving && w.engraving.text) || "").replace(/[.\s]+$/, "").trim();
+    if (!t) return "확인 중";
+    t = t.replace(/ 또는 /g, " / ");
+    t = t.replace(/\(([^()\s]+)\s+강화[^()]*\)/g, "($1)");
+    return t;
+  }
+
+  var CIRCLED = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩"];
+  function circledMark(i) { return CIRCLED[i] || (i + 1) + "."; }
+
+  /** 상세 응답을 900자 이내로 나눠 보낸다. 넘치면 모든 통에 헤더 + (1/2) 표기를 붙인다 */
+  function replyChunked(chat, header, lines, limit) {
+    limit = limit || DETAIL_LIMIT;
+    var budget = limit - String(header).length - 16;
+    if (budget < 200) budget = 200;
+    var chunks = F.chunkLines(lines, budget);
+    if (!chunks.length) { chat.reply(header); return; }
+    if (chunks.length === 1) { chat.reply(header + "\n" + chunks[0].join("\n")); return; }
+    for (var i = 0; i < chunks.length; i++) {
+      chat.reply(header + " (" + (i + 1) + "/" + chunks.length + ")\n" + chunks[i].join("\n"));
     }
-    return lines;
   }
 
-  /** 세공 목록 - "원소 · 강타 · 연타"처럼 한 줄로 이어붙임(요청: #태그 나열보다 이게 더 보기 좋음) */
-  function formatEngravingLine(tags) {
-    return tags.join(" \u00B7 ");
+  /** stats.text 첫 문장(컨닝페이퍼 문구 앞)만 뽑는다 */
+  function statsFirstLine(text) {
+    var t = String(text || "");
+    var idx = t.indexOf(" 컨닝페이퍼");
+    if (idx !== -1) t = t.substring(0, idx);
+    idx = t.indexOf(". ");
+    if (idx !== -1) t = t.substring(0, idx);
+    idx = t.indexOf(", ");
+    if (idx !== -1) t = t.substring(0, idx);
+    return t.replace(/[.,\s]+$/, "").trim();
   }
 
-  var SECTION_LINE = "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501";
+  function pushStatsLines(lines, w) {
+    var st = w.stats || {};
+    var status = st.status;
+    var cg = (w.cheatsheet && w.cheatsheet.stat_goal) || [];
+    if (status === "검증") {
+      lines.push("📊 스탯 " + statsFirstLine(st.text));
+      var m = String(st.text || "").match(/컨닝페이퍼:\s*(.+?)\.?\s*$/);
+      if (m) lines.push("   컨닝 10.05: " + m[1].replace(/\.\s*$/, "").trim());
+      return;
+    }
+    if (status === "참고(미확인)" && cg.length) {
+      var s = String(cg[0].text || "").split(" — ")[0];
+      s = s.replace(/치명타/g, "치명");
+      s = s.replace(/([천백만])\s+(후반|초반)/g, "$1$2");
+      s = s.replace(/\s*이상/g, "+").trim();
+      lines.push("📊 스탯(컨닝 10.05) " + s);
+      return;
+    }
+    if (status === "참고(미확인)" && st.text) {
+      lines.push("📊 스탯 " + String(st.text).replace(/[.\s]+$/, "").trim() + " (위키DB 미확인)");
+      return;
+    }
+    lines.push("📊 스탯 확인 중");
+  }
 
   /**
-   * 직업 종합 가이드 - "이것 하나만 보면 세팅 끝" 목표로 태그/장신구/방어구/무기·엠블럼/
-   * 제보의 영역(개조+세공+비고)/스탯/펫/사이클을 섹션 구분선으로 나눠서 한 번에 보여준다.
-   * 데이터 없는 섹션은 자동으로 안 보인다.
+   * 직업 종합 카드 - 수아 님이 승인한 포맷(전사 766자 / 악사 796자).
+   * 카드의 한 줄 요약(펫·콤보·콘텐츠·패치)은 JSON의 card_digest에 들어있다.
    */
   function buildJobOverview(jobName) {
-    var data = RUNE_TIER[jobName];
-    var lines = [jobIcon(jobName) + " " + jobName];
-    if (data && data.태그 && data.태그.length) lines.push(data.태그.join(" \u00B7 "));
-    lines.push("", SECTION_LINE);
+    var w = JOBS[jobName];
+    if (!w) return jobIcon(jobName) + " " + jobName + "\n\n아직 준비 중이에요";
+    var dg = w.card_digest || {};
+    var lines = [];
+    lines.push(jobIcon(jobName) + " " + jobName + " · " + (w.tags || []).join(" · ") + " (" + (w.role || "") + ")");
+    lines.push("기준 " + AS_OF + " · 룬% 에린넷 12/30 · 세팅 위키DB 12/24 · 컨닝 10.05(황산갈매기)");
+    lines.push("※ + 원형룬 · (고대) 고대룬 · (신규) 시즌3 신규 · %는 채용률(동명 룬 합산)");
+    lines.push("");
 
-    var runeLines = buildRuneTierLines(jobName);
-    if (runeLines.length) {
-      lines.push("", "\uD83E\uDDFF 추천 룬", "");
-      lines.push.apply(lines, runeLines);
-      lines.push("", SECTION_LINE);
-    }
-
-    var reportLines = buildReportLines(jobName);
-    if (reportLines.length) {
-      lines.push("", "\uD83D\uDCCB 제보의 영역", "");
-      lines.push.apply(lines, reportLines);
-      lines.push("", SECTION_LINE);
-    } else {
-      // 신규 스키마 데이터가 아직 없는 직업(있을 경우 대비) - 예전 방식(개조/세공 각각)으로 폴백
-      lines.push("", "\uD83D\uDD27 추천 개조", "");
-      var codes = JOB_TO_CODES[jobName];
-      lines.push.apply(lines, codes && codes.length ? formatRemodelList(codes) : ["준비중입니다."]);
-      lines.push("", SECTION_LINE);
-
-      lines.push("", "\uD83D\uDC8E 추천 세공", "");
-      var tags = ENGRAVING[jobName];
-      lines.push(tags && tags.length ? formatEngravingLine(tags) : "준비중입니다.");
-      lines.push("", SECTION_LINE);
-    }
-
-    if (data && data.참고) {
-      lines.push("", "\uD83D\uDCCC 참고", "", data.참고, "", SECTION_LINE);
-    }
-
-    if (JOB_STATS[jobName]) {
-      lines.push("", "\uD83D\uDCCA 추천 스탯", "");
-      lines.push.apply(lines, JOB_STATS[jobName]);
-      lines.push("", SECTION_LINE);
-    }
-
-    if (JOB_PETS[jobName]) {
-      lines.push("", "\uD83D\uDC36 추천 펫", "");
-      lines.push.apply(lines, JOB_PETS[jobName]);
-      lines.push("", SECTION_LINE);
-    }
-
-    if (JOB_CYCLES[jobName] && JOB_CYCLES[jobName].length) {
-      lines.push("", "\uD83D\uDD04 추천 사이클", "");
-      var cycleList = JOB_CYCLES[jobName];
-      for (var cy = 0; cy < cycleList.length; cy++) {
-        if (cy > 0) lines.push("");
-        lines.push(cycleList[cy]);
+    var acc = slotLine(jobName, "accessory", 5, 10);
+    lines.push("💍 장신구");
+    lines.push(acc.text);
+    var nr = w.new_s3_accessory_rune;
+    var nrShown = false;
+    if (nr) {
+      for (var ai = 0; ai < acc.picked.length; ai++) {
+        if (acc.picked[ai].name === nr.name) nrShown = true;
       }
-      lines.push("", SECTION_LINE);
+      if (!nrShown) {
+        var np = nr.merged_pct !== undefined ? nr.merged_pct : nr.pct;
+        lines.push("└ 신규 " + nr.name + " " + rnd(np) + " (" + nr.rank + "위)");
+        lines.push("");
+      }
     }
 
-    lines.push("", "\uD83D\uDCD6 상세 명령어", "",
-      "!" + jobName + " 룬티어", "!" + jobName + " 개조", "!" + jobName + " 세공", "!" + jobName + " 사이클");
+    lines.push("⚔️ 무기");
+    lines.push(slotLine(jobName, "weapon", 4, null).text);
+    lines.push("🔷 엠블럼");
+    lines.push(slotLine(jobName, "emblem", 4, null).text);
+    lines.push("🛡️ 방어구");
+    var armor = (w.armor && w.armor.merged) || [];
+    var a1 = [], a2 = [];
+    for (var i = 0; i < armor.length; i++) {
+      if (i < 5) a1.push(shortItem(armor[i]));
+      else if (i < 8) a2.push(shortItem(armor[i]));
+    }
+    lines.push(a1.join(" · "));
+    if (a2.length) lines.push("└ " + a2.join(" · "));
+    lines.push("");
+
+    lines.push("⚙️ " + remodelShort(w) + " · 세공 " + engraveShort(w));
+    pushStatsLines(lines, w);
+    lines.push("🐶 펫 " + (dg.pet || "확인 중"));
+    lines.push("🔄 콤보(컨닝 10.05) " + (dg.combo || "확인 중"));
+    lines.push("🎯 콘텐츠(컨닝 10.05) " + (dg.content || "확인 중"));
+    var skillNames = [];
+    var sk = w.new_s3_skills || [];
+    for (var si = 0; si < sk.length; si++) skillNames.push(sk[si].name);
+    lines.push("🆕 시즌 스킬 " + skillNames.join(" · "));
+    var patch = dg.patch || {};
+    if (patch["12_23"]) lines.push("📌 12/23 " + patch["12_23"]);
+    if (patch["12_17"]) lines.push("📌 12/17 " + patch["12_17"]);
+    lines.push("");
+    lines.push("📖 !" + jobName + " 룬 · 개조 · 세공 · 스탯 · 펫 · 사이클 · 아티팩트");
     return lines.join("\n");
   }
 
-  var CATEGORY_ICONS = { "무기": "⚔️", "방어구": "\uD83D\uDEE1\uFE0F", "장신구": "\uD83D\uDC8D", "엠블럼": "\uD83D\uDD37" };
-  var ARMOR_SUBCATS = ["각성", "용문장", "침식", "그외"];
-  var ARMOR_SUBCAT_LABEL = { "각성": "각성", "용문장": "용문장", "침식": "침식", "그외": "그 외" };
-
-  /**
-   * 신규 룬티어 스키마 렌더링(2026-08 자료 갱신 반영).
-   * ⚠️ 기존엔 "무기/방어구/장신구/엠블럼"이 그냥 이름 나열 배열이었는데, 이번에
-   * 받은 자료는 장신구가 채용률 구간별(60%/30%/10%)로, 방어구가 각성/용문장/침식/
-   * 그외로 나뉘어 있고, 무기/엠블럼에 "대체" 옵션이 따로 있어서 스키마 자체를
-   * 확장했다(rune-tier.json 참고). 사람이 스크린샷을 옮겨적은 것이라 오탈자가
-   * 있을 수 있음 - 발견되면 rune-tier.json만 고치면 된다.
-   */
-  function buildRuneTierLines(jobName) {
-    var data = RUNE_TIER[jobName];
-    if (!data) return [];
+  /** 상세: !직업명 룬 (룬티어/티어/채용률 별칭) - 승인된 !전사 룬 포맷(809자) */
+  function buildRuneDetail(jobName) {
+    var w = JOBS[jobName];
+    if (!w) return jobIcon(jobName) + " " + jobName + " 룬\n\n아직 준비 중이에요";
     var lines = [];
-
-    if (data.장신구) {
-      lines.push(CATEGORY_ICONS.장신구 + " 장신구");
-      for (var tier in data.장신구) {
-        if (!data.장신구.hasOwnProperty(tier)) continue;
-        lines.push(tier + " : " + data.장신구[tier].join(" \u00B7 "));
+    lines.push("※ + 원형룬 · (고대) 고대룬 · (신규) 시즌3 신규 · 동명 룬은 합산 %");
+    lines.push("");
+    var slots = [["accessory", "💍 장신구"], ["weapon", "⚔️ 무기"], ["emblem", "🔷 엠블럼"], ["armor", "🛡️ 방어구"]];
+    for (var s = 0; s < slots.length; s++) {
+      var merged = (w[slots[s][0]] && w[slots[s][0]].merged) || [];
+      if (!merged.length) continue;
+      lines.push(slots[s][1]);
+      var row = [];
+      for (var i = 0; i < merged.length; i++) {
+        var it = merged[i];
+        row.push((i + 1) + ". " + it.name + tagText(it) + " " + fmtPct(it.pct));
+        if (row.length === 3 || i === merged.length - 1) {
+          lines.push(row.join(" · "));
+          row = [];
+        }
       }
+      lines.push("");
     }
-
-    if (data.방어구) {
-      if (lines.length) lines.push("");
-      lines.push(CATEGORY_ICONS.방어구 + " 방어구");
-      for (var a = 0; a < ARMOR_SUBCATS.length; a++) {
-        var subcat = ARMOR_SUBCATS[a];
-        var list = data.방어구[subcat];
-        if (!list || !list.length) continue;
-        lines.push(ARMOR_SUBCAT_LABEL[subcat] + " : " + list.join(" \u00B7 "));
-      }
+    var nr = w.new_s3_accessory_rune;
+    if (nr) {
+      var extra = nr.skill ? " — " + nr.skill + " 스킬 변화" : "";
+      lines.push("🍀 신규 장신구 " + nr.name + " " + fmtPct(nr.pct) + "% (에린넷 " + nr.rank + "위)" + extra);
     }
-
-    if (data.무기) {
-      if (lines.length) lines.push("");
-      var weaponLine = CATEGORY_ICONS.무기 + " 무기 : " + data.무기.주력.join(" \u00B7 ");
-      if (data.무기.대체 && data.무기.대체.length) weaponLine += " (대체: " + data.무기.대체.join(", ") + ")";
-      lines.push(weaponLine);
-    }
-
-    if (data.엠블럼) {
-      var emblemLine = CATEGORY_ICONS.엠블럼 + " 엠블럼 : " + data.엠블럼.주력.join(" \u00B7 ");
-      if (data.엠블럼.대체 && data.엠블럼.대체.length) emblemLine += " (대체: " + data.엠블럼.대체.join(", ") + ")";
-      lines.push(emblemLine);
-    }
-
-    return lines;
+    var skillNames = [];
+    var sk = w.new_s3_skills || [];
+    for (var si = 0; si < sk.length; si++) skillNames.push(sk[si].name);
+    lines.push("🆕 시즌 스킬 " + skillNames.join(" · "));
+    lines.push("📖 !" + jobName + " · !" + jobName + " 개조 · !" + jobName + " 세공");
+    var header = jobIcon(jobName) + " " + jobName + " 룬 · 기준 " + AS_OF + " (에린넷 채용률 / 위키DB)";
+    return { header: header, lines: lines };
   }
 
-  /** 제보의 영역 - 조합별로 번호 매겨서 개조/세공/비고를 묶어 보여준다(스크린샷의 "제보의 영역" 표 그대로) */
-  function buildReportLines(jobName) {
-    var data = RUNE_TIER[jobName];
-    if (!data || !data.제보 || !data.제보.length) return [];
+  function buildRemodelDetail(jobName) {
+    var w = JOBS[jobName];
     var lines = [];
-    for (var i = 0; i < data.제보.length; i++) {
-      var r = data.제보[i];
-      if (i > 0) lines.push("");
-      lines.push(circledMark(i) + " " + r.조합);
-      if (r.개조) lines.push("개조 " + r.개조);
-      if (r.세공 && r.세공.length) lines.push("세공 " + r.세공.join(" \u00B7 "));
-      if (r.비고) lines.push("비고 " + r.비고);
+    lines.push("위키DB: " + trimDot((w.skill_remodel && w.skill_remodel.text) || "확인 중") + " · " + statusLabel(w.skill_remodel && w.skill_remodel.status));
+    lines.push("세공: " + trimDot((w.engraving && w.engraving.text) || "확인 중") + " · " + statusLabel(w.engraving && w.engraving.status));
+    lines.push("");
+    lines.push("📌 실전 세팅 (컨닝 10.05)");
+    var sets = (w.cheatsheet && w.cheatsheet.sets) || [];
+    if (!sets.length) {
+      lines.push("• 실전 세팅 자료는 아직 없어요");
     }
-    return lines;
+    for (var i = 0; i < sets.length; i++) {
+      var st = sets[i];
+      lines.push(circledMark(i) + " " + (st.name || ""));
+      var meta = [];
+      if (st.mod) meta.push(st.mod);
+      if (st.engrave) meta.push(st.engrave);
+      else if (st.sg) meta.push("세공 " + st.sg);
+      if (meta.length) lines.push("   " + meta.join(" · "));
+      if (st.note) lines.push("   " + clip(st.note, 150));
+      if (i < sets.length - 1) lines.push("");
+    }
+    return { header: jobIcon(jobName) + " " + jobName + " 개조 · 기준 " + AS_OF + " (위키DB)", lines: lines };
   }
 
-  function buildRuneTierDetail(jobName) {
-    var lines = buildRuneTierLines(jobName);
-    if (!lines.length) return null;
-    return [jobIcon(jobName) + " " + jobName + " 룬티어", ""].concat(lines).join("\n");
+  function buildEngravingDetail(jobName) {
+    var w = JOBS[jobName];
+    var eg = w.engraving || {};
+    var lines = [];
+    lines.push("위키DB: " + trimDot(eg.text || "확인 중") + " · " + statusLabel(eg.status));
+    if (eg.s2_tags && eg.s2_tags.length) lines.push("시즌2 태그: " + eg.s2_tags.join(" · "));
+    lines.push("");
+    lines.push("📌 실전 세팅 (컨닝 10.05)");
+    var sets = (w.cheatsheet && w.cheatsheet.sets) || [];
+    if (!sets.length) lines.push("• 실전 세팅 자료는 아직 없어요");
+    for (var i = 0; i < sets.length; i++) {
+      var st = sets[i];
+      var eng = st.engrave || (st.sg ? "세공 " + st.sg : "");
+      lines.push(circledMark(i) + " " + (st.name || "") + (st.mod ? " (" + st.mod + ")" : "") + (eng ? " — " + eng : ""));
+      if (st.note) lines.push("   " + clip(st.note, 140));
+      if (i < sets.length - 1) lines.push("");
+    }
+    return { header: jobIcon(jobName) + " " + jobName + " 세공 · 기준 " + AS_OF + " (위키DB)", lines: lines };
   }
 
-  // ---- !룬티어 (전체 직업 목록) ----
-  GoombaBot.registerCommand("룬티어", {
-    category: "정보", summary: "직업별 룬 티어 조회", usage: ["!룬티어", "!기사 룬티어"],
-    detail: { title: "⚔️ 룬티어", examples: ["!룬티어", "!기사 룬티어"], features: ["!룬티어로 전체 직업 목록, !직업명 룬티어로 그 직업 상세"] },
-    execute: function (chat) {
-      var lines = ["\uD83D\uDCD6 직업 선택", ""];
-      var sorted = JOB_NAMES.slice().sort(function (a, b) { return a < b ? -1 : (a > b ? 1 : 0); });
-      for (var i = 0; i < sorted.length; i++) lines.push(jobIcon(sorted[i]) + " " + sorted[i]);
-      lines.push("", "사용법", "!기사 룬티어");
-      chat.reply(lines.join("\n"));
+  function buildStatsDetail(jobName) {
+    var w = JOBS[jobName];
+    var st = w.stats || {};
+    var lines = [];
+    lines.push("위키DB: " + trimDot(st.text || "확인 중") + " · " + statusLabel(st.status));
+    var sg = (w.cheatsheet && w.cheatsheet.stat_goal) || [];
+    if (sg.length) {
+      lines.push("");
+      lines.push("📌 컨닝 10.05 스탯 목표");
+      for (var g = 0; g < sg.length; g++) lines.push("• " + clip(sg[g].text, 180));
     }
-  });
+    if (st.s2 && st.s2.length) {
+      lines.push("");
+      lines.push("🗂 시즌2 기록 (참고)");
+      for (var i = 0; i < st.s2.length; i++) lines.push("• " + clip(st.s2[i], 140));
+    }
+    return { header: jobIcon(jobName) + " " + jobName + " 스탯 · 기준 " + AS_OF, lines: lines };
+  }
 
-  // ⚠️ 확장 포인트 - 나중에 데이터(stat.json, pet.json, cycle.json 등)가 생기면
-  // 이 맵에 렌더 함수만 추가하면 "!직업명 스탯" 같은 서브명령어가 자동으로 살아난다.
-  // 지금은 전부 데이터가 없어서 "준비중입니다."만 보여준다.
-  var SUBCOMMANDS = {
-    "룬티어": function (jobName) { return buildRuneTierDetail(jobName) || (F.emoji.warn + " " + jobName + "의 룬티어 데이터가 없습니다."); },
-    "개조": function (jobName) {
-      var reports = RUNE_TIER[jobName] && RUNE_TIER[jobName].제보;
-      var lines = [jobIcon(jobName) + " " + jobName + " 개조", ""];
-      if (reports && reports.length) {
-        for (var i = 0; i < reports.length; i++) {
-          if (!reports[i].개조) continue;
-          if (lines.length > 2) lines.push("");
-          lines.push(circledMark(i) + " " + reports[i].조합);
-          lines.push("개조 " + reports[i].개조);
-          if (reports[i].비고) lines.push("비고 " + reports[i].비고);
-        }
-        if (lines.length === 2) lines.push("준비중입니다.");
-      } else {
-        var codes = JOB_TO_CODES[jobName];
-        lines.push.apply(lines, codes && codes.length ? formatRemodelList(codes) : ["준비중입니다."]);
+  function buildPetDetail(jobName) {
+    var w = JOBS[jobName];
+    var pet = w.pet || {};
+    var lines = [];
+    lines.push("시즌3: " + (pet.status === "확인 중" ? "아직 시즌3 자료가 없어요 (확인 중)" : (pet.text || "확인 중")));
+    var sg = (w.cheatsheet && w.cheatsheet.stat_goal) || [];
+    var found = false;
+    for (var g = 0; g < sg.length; g++) {
+      var m = String(sg[g].text || "").match(/펫\s+[^\s—]+/);
+      if (m) {
+        if (!found) { lines.push(""); lines.push("📌 컨닝 10.05 메모"); found = true; }
+        lines.push("• " + clip(sg[g].text, 180));
       }
-      return lines.join("\n");
-    },
-    "세공": function (jobName) {
-      var reports2 = RUNE_TIER[jobName] && RUNE_TIER[jobName].제보;
-      var lines2 = [jobIcon(jobName) + " " + jobName + " 세공", ""];
-      if (reports2 && reports2.length) {
-        for (var j2 = 0; j2 < reports2.length; j2++) {
-          if (!reports2[j2].세공) continue;
-          if (lines2.length > 2) lines2.push("");
-          lines2.push(circledMark(j2) + " " + reports2[j2].조합);
-          lines2.push("세공 " + formatEngravingLine(reports2[j2].세공));
-          if (reports2[j2].비고) lines2.push("비고 " + reports2[j2].비고);
-        }
-        if (lines2.length === 2) lines2.push("준비중입니다.");
-      } else {
-        var tags = ENGRAVING[jobName];
-        lines2.push(tags && tags.length ? formatEngravingLine(tags) : "준비중입니다.");
-      }
-      return lines2.join("\n");
-    },
-    "스탯": function (jobName) {
-      var list = JOB_STATS[jobName];
-      var lines = [jobIcon(jobName) + " " + jobName + " 스탯", ""];
-      lines.push.apply(lines, (list && list.length) ? list : ["준비중입니다."]);
-      return lines.join("\n");
-    },
-    "펫": function (jobName) {
-      var list = JOB_PETS[jobName];
-      var lines = [jobIcon(jobName) + " " + jobName + " 펫", ""];
-      lines.push.apply(lines, (list && list.length) ? list : ["준비중입니다."]);
-      return lines.join("\n");
-    },
-    "사이클": function (jobName) {
-      var list = JOB_CYCLES[jobName];
-      var lines = [jobIcon(jobName) + " " + jobName + " 사이클", ""];
-      if (list && list.length) {
-        for (var cy = 0; cy < list.length; cy++) {
-          if (cy > 0) lines.push("");
-          lines.push(list[cy]);
-        }
-      } else {
-        lines.push("준비중입니다.");
-      }
-      return lines.join("\n");
-    },
-    "장신구": function (jobName) { return jobIcon(jobName) + " " + jobName + " 장신구\n\n준비중입니다."; },
-    "가이드": function (jobName) { return jobIcon(jobName) + " " + jobName + " 가이드\n\n준비중입니다."; }
-  };
+    }
+    if (pet.s2 && pet.s2.length) {
+      lines.push("");
+      lines.push("🗂 시즌2 기록 (참고)");
+      for (var i = 0; i < pet.s2.length; i++) lines.push("• " + clip(pet.s2[i], 150));
+    } else if (!found) {
+      lines.push("");
+      lines.push("아직 시즌3·시즌2 펫 자료가 없어요");
+    }
+    return { header: jobIcon(jobName) + " " + jobName + " 펫 · 기준 " + AS_OF, lines: lines };
+  }
 
-  /** 직업 하나의 명령어를 등록한다(정식명+별칭 전부 이 함수로) - "!직업명"과 "!직업명 [서브명령어]" 둘 다 처리. */
+  function buildCycleDetail(jobName) {
+    var w = JOBS[jobName];
+    var cy = w.cycle || {};
+    var lines = [];
+    lines.push("위키DB: " + (cy.one_liner || "확인 중") + " · " + statusLabel(cy.status));
+    var combos = cy.cheatsheet_combos_1005 || [];
+    if (combos.length) {
+      lines.push("");
+      lines.push("📌 컨닝 10.05 콤보");
+      for (var i = 0; i < combos.length; i++) {
+        var c = combos[i];
+        lines.push(circledMark(i) + " " + c.when);
+        lines.push("   " + clip(c.combo, 220));
+        if (c.note) lines.push("   " + clip(c.note, 120));
+      }
+    } else {
+      lines.push("");
+      lines.push("컨닝 10.05 콤보 자료는 아직 없어요");
+    }
+    if (cy.s2 && cy.s2.length) {
+      lines.push("");
+      lines.push("🗂 시즌2 기록 (참고)");
+      for (var s = 0; s < cy.s2.length; s++) lines.push("• " + clip(cy.s2[s], 130));
+    }
+    return { header: jobIcon(jobName) + " " + jobName + " 사이클 · 기준 " + AS_OF, lines: lines };
+  }
+
+  function buildArtifactDetail(jobName) {
+    var w = JOBS[jobName];
+    var art = w.artifact || {};
+    var lines = [];
+    if (art.status === "확인 중" || !art.text) {
+      lines.push("아직 시즌3 아티팩트 자료가 없어요 (확인 중)");
+    } else {
+      lines.push("위키DB: " + art.text + " · " + statusLabel(art.status));
+    }
+    lines.push("");
+    lines.push("ℹ️ 아티팩트는 팔라딘 변신 공용이라 직업 전용 세팅은 아니에요");
+    return { header: jobIcon(jobName) + " " + jobName + " 아티팩트", lines: lines };
+  }
+
+  function buildSkillcardFullText(jobName) {
+    var data = JOB_SKILLCARDS[jobName];
+    var lines = [jobIcon(jobName) + " " + jobName + " 스킬카드", ""];
+    if (!data || !data.레벨별 || !data.레벨별.length) {
+      lines.push("아직 준비 중이에요");
+      return { header: lines[0], lines: lines.slice(1) };
+    }
+    lines.push("🎴 레벨별 스킬카드");
+    for (var i = 0; i < data.레벨별.length; i++) lines.push(data.레벨별[i].level + " " + data.레벨별[i].name);
+    if (data.우선순위 && data.우선순위.length) {
+      var parts = [];
+      for (var p = 0; p < data.우선순위.length; p++) parts.push((p + 1) + "순위 " + data.우선순위[p]);
+      lines.push("", "🎯 스탯 우선순위", parts.join(" · "));
+    }
+    return { header: lines[0], lines: lines.slice(1) };
+  }
+
+  function detailResult(jobName, kind) {
+    if (kind === "룬") return buildRuneDetail(jobName);
+    if (kind === "개조") return buildRemodelDetail(jobName);
+    if (kind === "세공") return buildEngravingDetail(jobName);
+    if (kind === "스탯") return buildStatsDetail(jobName);
+    if (kind === "펫") return buildPetDetail(jobName);
+    if (kind === "사이클") return buildCycleDetail(jobName);
+    if (kind === "아티팩트") return buildArtifactDetail(jobName);
+    if (kind === "스킬카드") return buildSkillcardFullText(jobName);
+    return null;
+  }
+
+  var RUNE_ALIASES = { "룬": 1, "룬티어": 1, "티어": 1, "채용률": 1, "장신구": 1 };
+
+  /** 직업 하나의 명령어를 등록한다(정식명+별칭 전부 이 함수로) */
   function registerJobCommand(commandName, canonicalName) {
     GoombaBot.registerCommand(commandName, {
-      category: "직업", summary: canonicalName + " 정보(개조/세공/룬티어)", usage: ["!" + commandName, "!" + commandName + " 룬티어"],
-      detail: { title: canonicalName, examples: ["!" + commandName, "!" + commandName + " 룬티어"], features: ["!" + commandName + "만 치면 개조/세공, !" + commandName + " 룬티어는 룬 티어"] },
+      category: "직업",
+      summary: canonicalName + " 추천 룬·세팅 보기",
+      usage: ["!" + commandName, "!" + commandName + " 룬"],
+      detail: {
+        title: canonicalName,
+        examples: ["!" + commandName, "!" + commandName + " 룬", "!" + commandName + " 개조"],
+        features: ["!" + commandName + " 치면 룬·세팅 요약, !" + commandName + " 룬은 룬 순위", "개조·세공·스탯·펫·사이클·아티팩트도 !" + commandName + " 뒤에 붙여서 확인해요"]
+      },
       execute: function (chat) {
         var sub = String(chat.args[0] || "");
-        if (SUBCOMMANDS.hasOwnProperty(sub)) {
-          chat.reply(SUBCOMMANDS[sub](canonicalName));
+        if (RUNE_ALIASES.hasOwnProperty(sub)) {
+          var r = buildRuneDetail(canonicalName);
+          replyChunked(chat, r.header, r.lines);
+          return;
+        }
+        if (sub === "가이드") { chat.reply(buildJobOverview(canonicalName)); return; }
+        var res = detailResult(canonicalName, sub);
+        if (res) {
+          replyChunked(chat, res.header, res.lines);
           return;
         }
         chat.reply(buildJobOverview(canonicalName));
@@ -1415,81 +2007,131 @@ var JOB_CYCLES = require("../data/job-cycles.json");
     });
   }
 
+  // ---- !룬티어 (전체 직업 목록) - 표시는 "룬 티어" ----
+  GoombaBot.registerCommand("룬티어", {
+    category: "정보", summary: "직업별 룬 순위 보기", usage: ["!룬티어", "!기사 룬"],
+    detail: { title: "⚔️ 룬 티어", examples: ["!룬티어", "!기사 룬"], features: ["!룬티어로 전체 직업 목록, !직업명 룬으로 그 직업 상세"] },
+    execute: function (chat) {
+      var lines = ["📖 직업 선택", ""];
+      var sorted = JOB_NAMES.slice().sort(function (a, b) { return a < b ? -1 : (a > b ? 1 : 0); });
+      for (var i = 0; i < sorted.length; i++) lines.push(jobIcon(sorted[i]) + " " + sorted[i]);
+      lines.push("", "사용법", "!기사 룬");
+      chat.reply(lines.join("\n"));
+    }
+  });
+
+  // ---- !개조 (목록 / 번호로 사용 직업 검색) ----
+  function jobMatchesCode(w, code) {
+    var rx = new RegExp("(^|[^0-9])" + code + "([^0-9]|$)");
+    if (w.skill_remodel && rx.test(String(w.skill_remodel.text || ""))) return true;
+    var sets = (w.cheatsheet && w.cheatsheet.sets) || [];
+    for (var i = 0; i < sets.length; i++) {
+      if (sets[i].mod && rx.test(String(sets[i].mod))) return true;
+    }
+    return false;
+  }
+
+  GoombaBot.registerCommand("개조", {
+    category: "정보", summary: "개조 목록/번호로 사용 직업 검색", usage: ["!개조", "!개조 246"],
+    detail: { title: "\uD83D\uDD2E 개조 검색", examples: ["!개조", "!개조 246"], features: ["!개조만 치면 전 직업 추천 개조 목록, !개조 246처럼 번호를 입력하면 그 개조를 쓰는 직업을 세공·실전 세팅과 함께 보여줘요"] },
+    execute: function (chat) {
+      var code = String(chat.args[0] || "").trim();
+      var sortedJobs = JOB_NAMES.slice().sort(function (a, b) { return a < b ? -1 : (a > b ? 1 : 0); });
+      if (!code) {
+        var lines0 = [];
+        for (var j = 0; j < sortedJobs.length; j++) {
+          var w0 = JOBS[sortedJobs[j]];
+          lines0.push(jobIcon(sortedJobs[j]) + " " + sortedJobs[j] + " — " + remodelShort(w0));
+        }
+        replyChunked(chat, "\uD83D\uDD2E 개조 목록 · 기준 " + AS_OF, lines0);
+        return;
+      }
+      var hits = [];
+      for (var k = 0; k < sortedJobs.length; k++) {
+        var w = JOBS[sortedJobs[k]];
+        if (jobMatchesCode(w, code)) hits.push(sortedJobs[k]);
+      }
+      if (!hits.length) {
+        chat.reply(F.emoji.warn + " '" + code + "' 개조 데이터는 없어요. !개조 치면 전체 목록이 나와요");
+        return;
+      }
+      var lines = ["기준 " + AS_OF + " (위키DB · 컨닝 10.05)"];
+      for (var h = 0; h < hits.length; h++) {
+        var job = hits[h];
+        var ww = JOBS[job];
+        lines.push("", jobIcon(job) + " " + job + " — " + remodelShort(ww));
+        if (ww.engraving && ww.engraving.text) lines.push("  세공: " + clip(ww.engraving.text, 90));
+        var sets = (ww.cheatsheet && ww.cheatsheet.sets) || [];
+        for (var s = 0; s < sets.length; s++) {
+          if (sets[s].mod && sets[s].mod.indexOf(code) !== -1) {
+            lines.push("  실전: " + sets[s].name + " (" + sets[s].mod + (sets[s].engrave ? " · " + sets[s].engrave : "") + ")");
+          }
+        }
+      }
+      replyChunked(chat, "\uD83D\uDD2E 개조 " + code, lines);
+    }
+  });
+
+  // ---- !세공 (목록 / 태그로 사용 직업 검색) ----
+  function jobMatchesEngrave(w, tag) {
+    if (w.engraving && String(w.engraving.text || "").indexOf(tag) !== -1) return true;
+    if (w.engraving && w.engraving.s2_tags) {
+      for (var i = 0; i < w.engraving.s2_tags.length; i++) {
+        if (String(w.engraving.s2_tags[i]).indexOf(tag) !== -1) return true;
+      }
+    }
+    var sets = (w.cheatsheet && w.cheatsheet.sets) || [];
+    for (var s = 0; s < sets.length; s++) {
+      if (String(sets[s].sg || "").indexOf(tag) !== -1 || String(sets[s].engrave || "").indexOf(tag) !== -1) return true;
+    }
+    return false;
+  }
+
+  GoombaBot.registerCommand("세공", {
+    category: "정보", summary: "세공 목록/태그로 사용 직업 검색", usage: ["!세공", "!세공 강타"],
+    detail: { title: "\uD83D\uDC8E 세공 검색", examples: ["!세공", "!세공 강타"], features: ["!세공만 치면 전 직업 추천 세공 목록, !세공 강타처럼 태그를 입력하면 그 태그를 쓰는 직업을 실전 세팅과 함께 보여줘요"] },
+    execute: function (chat) {
+      var tag = String(chat.args[0] || "").trim();
+      var sortedJobs = JOB_NAMES.slice().sort(function (a, b) { return a < b ? -1 : (a > b ? 1 : 0); });
+      if (!tag) {
+        var lines0 = [];
+        for (var j = 0; j < sortedJobs.length; j++) {
+          lines0.push(jobIcon(sortedJobs[j]) + " " + sortedJobs[j] + " — " + engraveShort(JOBS[sortedJobs[j]]));
+        }
+        replyChunked(chat, "\uD83D\uDC8E 세공 목록 · 기준 " + AS_OF, lines0);
+        return;
+      }
+      var hits = [];
+      for (var k = 0; k < sortedJobs.length; k++) {
+        if (jobMatchesEngrave(JOBS[sortedJobs[k]], tag)) hits.push(sortedJobs[k]);
+      }
+      if (!hits.length) {
+        chat.reply("'" + tag + "' 태그를 추천하는 직업은 없어요. !세공 치면 전체 목록이 나와요");
+        return;
+      }
+      var lines = ["기준 " + AS_OF + " (위키DB · 컨닝 10.05)"];
+      for (var h = 0; h < hits.length; h++) {
+        var job = hits[h];
+        var ww = JOBS[job];
+        lines.push("", jobIcon(job) + " " + job + " — " + engraveShort(ww));
+        var sets = (ww.cheatsheet && ww.cheatsheet.sets) || [];
+        for (var s = 0; s < sets.length; s++) {
+          var hay = String(sets[s].sg || "") + " " + String(sets[s].engrave || "");
+          if (hay.indexOf(tag) !== -1) lines.push("  실전: " + sets[s].name + (sets[s].mod ? " (" + sets[s].mod + ")" : "") + " — " + (sets[s].engrave || ("세공 " + sets[s].sg)));
+        }
+      }
+      replyChunked(chat, "\uD83D\uDC8E " + tag + " 태그 사용 직업", lines);
+    }
+  });
+
   for (var j = 0; j < JOB_NAMES.length; j++) registerJobCommand(JOB_NAMES[j], JOB_NAMES[j]);
   for (var alias in JOB_ALIASES) {
     if (JOB_ALIASES.hasOwnProperty(alias)) registerJobCommand(alias, JOB_ALIASES[alias]);
   }
-
-  // ---- !개조 [번호] ----
-  GoombaBot.registerCommand("개조", {
-    category: "정보", summary: "개조 목록/번호로 사용 직업 검색", usage: ["!개조", "!개조 135"],
-    detail: { title: "\uD83D\uDD2E 개조 검색", examples: ["!개조", "!개조 135"], features: ["!개조만 치면 전 직업 추천 개조 목록, !개조 135처럼 번호를 입력하면 그 개조를 쓰는 직업들을 조합/세공/비고와 함께 보여줍니다"] },
-    execute: function (chat) {
-      var code = String(chat.args[0] || "").trim();
-
-      if (!code) {
-        var lines0 = ["\uD83D\uDD2E 개조 목록", ""];
-        var sortedJobs = JOB_NAMES.slice().sort(function (a, b) { return a < b ? -1 : (a > b ? 1 : 0); });
-        for (var j = 0; j < sortedJobs.length; j++) {
-          var reportLines = buildReportLines(sortedJobs[j]);
-          if (!reportLines.length) continue;
-          lines0.push(sortedJobs[j]);
-          lines0.push.apply(lines0, reportLines);
-          lines0.push("");
-        }
-        chat.reply(lines0.join("\n").replace(/\n+$/, ""));
-        return;
-      }
-
-      var codeReports = CODE_TO_REPORTS[code];
-      if (!codeReports || !codeReports.length) { chat.reply(F.emoji.warn + " '" + code + "' 개조 데이터가 없습니다."); return; }
-      var lines = ["\uD83D\uDD2E 개조 " + code, "", "사용 직업"];
-      for (var i = 0; i < codeReports.length; i++) {
-        var cr = codeReports[i];
-        lines.push("• " + cr.job + " (" + cr.조합 + ")" + (cr.비고 ? " - " + cr.비고 : ""));
-      }
-      chat.reply(lines.join("\n"));
-    }
-  });
-
-  // ---- !세공 [태그] ----
-  GoombaBot.registerCommand("세공", {
-    category: "정보", summary: "세공 목록/태그로 사용 직업 검색", usage: ["!세공", "!세공 강타"],
-    detail: { title: "\uD83D\uDC8E 세공 검색", examples: ["!세공", "!세공 강타"], features: ["!세공만 치면 전 직업 추천 세공 목록, !세공 강타처럼 태그를 입력하면 그 태그를 추천하는 직업들을 조합/비고와 함께 보여줍니다"] },
-    execute: function (chat) {
-      var tag = String(chat.args[0] || "").trim();
-
-      if (!tag) {
-        var lines0 = ["\uD83D\uDC8E 세공 목록", ""];
-        var sortedJobs = JOB_NAMES.slice().sort(function (a, b) { return a < b ? -1 : (a > b ? 1 : 0); });
-        for (var j = 0; j < sortedJobs.length; j++) {
-          var reportLines = buildReportLines(sortedJobs[j]);
-          if (!reportLines.length) continue;
-          lines0.push(sortedJobs[j]);
-          lines0.push.apply(lines0, reportLines);
-          lines0.push("");
-        }
-        chat.reply(lines0.join("\n").replace(/\n+$/, ""));
-        return;
-      }
-
-      var tagReports = findReportsByEngravingTag(tag);
-      var lines = ["\uD83D\uDC8E " + tag + " 태그 사용 직업", ""];
-      if (tagReports.length === 0) { lines.push("해당 태그를 추천하는 직업이 없습니다."); } else {
-        for (var i = 0; i < tagReports.length; i++) {
-          var tr = tagReports[i];
-          lines.push("• " + tr.job + " (" + tr.조합 + ")" + (tr.비고 ? " - " + tr.비고 : ""));
-        }
-      }
-      chat.reply(lines.join("\n"));
-    }
-  });
 })();
 
 module.exports = { GoombaBot: GoombaBot };
-
-
-},{"../core/api.js":12,"../core/config.js":14,"../core/format.js":15,"../core/router.js":16,"../data/engraving.json":17,"../data/job-aliases.json":18,"../data/job-cycles.json":19,"../data/job-pets.json":20,"../data/job-stats.json":21,"../data/rune-tier.json":22,"../data/skill-remodel.json":24}],6:[function(require,module,exports){
+},{"../core/api.js":15,"../core/config.js":17,"../core/format.js":18,"../core/router.js":19,"../data/class-artifacts.json":24,"../data/engraving.json":26,"../data/job-aliases.json":28,"../data/job-cycles.json":29,"../data/job-pets.json":30,"../data/job-skillcards.json":31,"../data/job-stats.json":32,"../data/rune-tier.json":37,"../data/skill-remodel.json":40}],8:[function(require,module,exports){
 
 /**
  * commands/maintenance.js
@@ -1563,9 +2205,9 @@ GoombaBot.provider = GoombaBot.provider || {};
     detail: {
       title: F.emoji.notice + " 공지 조회", examples: ["!공지", "!공지 켜기", "!공지 테스트"],
       features: [
-        "최근 공지 5개를 보여줍니다",
-        "!공지 켜기/끄기로 이 방에서 마비노기 모바일 공식 공지·업데이트 자동알림을 받을지 정할 수 있습니다",
-        "!공지 테스트로 실제 발송되는 형식을 미리 볼 수 있습니다(실제 알림은 아님, 나에게만 보임)"
+        "최근 공지 5개를 보여줘요",
+        "!공지 켜기/끄기로 이 방에서 마비노기 모바일 공식 공지·업데이트 자동알림을 받을지 정할 수 있어요",
+        "!공지 테스트로 실제 발송되는 형식을 미리 볼 수 있어요(실제 알림은 아님, 나에게만 보임)"
       ]
     },
     execute: function (chat) {
@@ -1575,7 +2217,7 @@ GoombaBot.provider = GoombaBot.provider || {};
       if (GoombaBot.officialNews && GoombaBot.officialNews.handleTestSub(chat, "공지")) return;
 
       var notices = P.getNotices(5);
-      if (notices.length === 0) { chat.reply(F.emoji.warn + " 공지사항을 가져오지 못했습니다."); return; }
+      if (notices.length === 0) { chat.reply(F.emoji.warn + " 공지사항을 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
       var lines = [];
       for (var i = 0; i < notices.length; i++) lines.push("▸ " + extractField(notices[i], ["title", "name"]));
       chat.reply(F.box(F.emoji.notice + " 최신 공지 " + notices.length + "개", lines));
@@ -1588,9 +2230,9 @@ GoombaBot.provider = GoombaBot.provider || {};
     detail: {
       title: F.emoji.maintenance + " 점검 상태", examples: ["!점검", "!점검 켜기", "!점검 테스트"],
       features: [
-        "🟢 정상운영 / 🔴 점검중을 한눈에 보여줍니다",
-        "!점검 켜기/끄기로 이 방에서 공식 점검 시작·종료·연장 자동알림을 받을지 정할 수 있습니다",
-        "!점검 테스트로 실제 발송되는 형식을 미리 볼 수 있습니다(실제 알림은 아님, 나에게만 보임)"
+        "🟢 정상 운영 / 🔴 점검 중을 한눈에 보여줘요",
+        "!점검 켜기/끄기로 이 방에서 공식 점검 시작·종료·연장 자동알림을 받을지 정할 수 있어요",
+        "!점검 테스트로 실제 발송되는 형식을 미리 볼 수 있어요(실제 알림은 아님, 나에게만 보임)"
       ]
     },
     execute: function (chat) {
@@ -1600,8 +2242,8 @@ GoombaBot.provider = GoombaBot.provider || {};
       if (GoombaBot.officialNews && GoombaBot.officialNews.handleTestSub(chat, "점검")) return;
 
       var status = P.getMaintenanceStatus();
-      if (!status.ok) { chat.reply(F.emoji.warn + " 점검 상태를 가져오지 못했습니다."); return; }
-      chat.reply(status.isUnderMaintenance ? F.emoji.red + " 현재 점검중입니다." : F.emoji.green + " 현재 정상 운영중입니다.");
+      if (!status.ok) { chat.reply(F.emoji.warn + " 점검 상태를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
+      chat.reply(status.isUnderMaintenance ? F.emoji.red + " 지금 점검 중이에요" : F.emoji.green + " 지금 정상 운영 중이에요");
     }
   });
 })();
@@ -1638,6 +2280,26 @@ GoombaBot.dispatchTick = function () {
     }
   }
 };
+
+/**
+ * ⚠️ 틱 진단용 모니터 - "어구 알림이 몇 주째 하나도 안 온다"는 문의가 들어왔는데,
+ * Event.TICK 자체가 실기기에서 실제로 도는지 확인할 방법이 그동안 전혀 없었다
+ * (어구감시/어구 개인알림/공식공지/점검알림 전부 이 TICK에 의존하는데, 전부 "로직은
+ * 맞는데 실기기 확인 안 됨" 상태였음). 가장 가벼운 모니터를 하나 만들어서 카운트만
+ * 센다 - DB에 매초 쓰면 부담이라 메모리에만 저장한다(세션 동안만 유효 -
+ * "!로더업데이트"로 재시작하면 0부터 다시 셈. 오히려 "방금 재시작됐다"는 것도
+ * 알 수 있어서 유용함). !틱진단(admin.js)에서 이 값을 읽어서 보여준다.
+ */
+GoombaBot._tickDebug = { count: 0, lastAt: 0 };
+GoombaBot.registerMonitor("틱카운터모니터", {
+  intervalMs: 1000,
+  check: function () {
+    GoombaBot._tickDebug.count++;
+    GoombaBot._tickDebug.lastAt = Date.now();
+    return null;
+  },
+  rooms: function () { return []; }
+});
 
 /**
  * ⚠️ 데이터 예열(prefetch) 모니터 - 실기기에서 !룬(1756건) 같은 무거운 데이터의
@@ -1687,7 +2349,7 @@ GoombaBot.registerMonitor("점검알림모니터", {
 
     if (previous === null) return null; // 최초 실행 - 기준점만 저장, 알림 없음
     if (previous === true && status.isUnderMaintenance === false) {
-      return GoombaBot.format.emoji.party + " 마비노기 모바일 점검이 종료되었습니다!\n현재 접속 가능합니다.";
+      return GoombaBot.format.emoji.party + " 마비노기 모바일 점검이 종료됐어요!\n지금 접속할 수 있어요.";
     }
     return null;
   },
@@ -1697,7 +2359,9 @@ GoombaBot.registerMonitor("점검알림모니터", {
 module.exports = { GoombaBot: GoombaBot };
 
 
-},{"../core/api.js":12,"../core/config.js":14,"../core/format.js":15,"../core/router.js":16}],7:[function(require,module,exports){
+
+
+},{"../core/api.js":15,"../core/config.js":17,"../core/format.js":18,"../core/router.js":19}],9:[function(require,module,exports){
 
 /**
  * commands/market.js
@@ -1710,6 +2374,8 @@ var GoombaBotConfig = require("../core/config.js").GoombaBotConfig;
 require("../core/api.js");
 require("../core/format.js");
 require("../core/router.js");
+
+var MARKET_SETS = require("../data/market-sets.json");
 
 GoombaBot.provider = GoombaBot.provider || {};
 
@@ -1773,18 +2439,153 @@ GoombaBot.provider = GoombaBot.provider || {};
     return ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2);
   }
 
+  /** "오후 3:42" 형태(요청받은 세트 시세 화면 스타일) - formatSyncedAt()의 24시간
+   * "15:42" 형태와는 별도로 유지(!시세 단일조회는 기존 스타일 그대로 안 건드림). */
+  function formatSyncedAt12h() {
+    var syncedAt = GoombaBot.storage.getSyncedAt ? GoombaBot.storage.getSyncedAt("market_catalog") : null;
+    if (!syncedAt) return "정보 없음";
+    var d = new Date(syncedAt);
+    var h = d.getHours();
+    var ampm = h < 12 ? "오전" : "오후";
+    var h12 = h % 12; if (h12 === 0) h12 = 12;
+    return ampm + " " + h12 + ":" + ("0" + d.getMinutes()).slice(-2);
+  }
+
+  /** ⚠️ "남은 수량"(재고) - 2026-08-23 공식 문서(open.mabimobi.life/docs)로
+   * "total_count"(등록 수량)라는 실제 필드명이 확인됨. 혹시 모를 이름 차이에
+   * 대비해서 예전에 추측했던 이름들도 후순위로 계속 시도한다(못 찾으면 생략). */
+  function extractQuantity(item) {
+    var q = extractField(item, ["total_count", "quantity", "stock", "remaining_quantity", "remain_qty", "remainQty", "count", "qty"]);
+    if (q === null || q === undefined) return null;
+    var n = Number(q);
+    return isNaN(n) ? null : n;
+  }
+
+  /** ⚠️ 신규(2026-08-23) - /market/prices(목록 조회) 응답엔 평균가/최고가 필드가
+   * 아예 없다는 게 공식 문서로 확인됐다. 대신 /market/prices/history가 kind_id
+   * 기준 OHLC 캔들 배열(points)을 주므로, 최근 days일치 high/low/close를 모아
+   * 직접 최저~최고 범위와 평균(종가 평균)을 계산한다. 네트워크 실패/필드 이상 시
+   * null을 돌려주고, 호출부는 "정보 없음"으로 정직하게 처리한다(지어내지 않음).
+   * 목록(여러 개 검색결과) 화면에서는 호출 안 함 - 정확히 하나로 좁혀진 상세화면
+   * 에서만 추가 API 호출 1회가 발생하도록 최소화. */
+  function fetchPriceRange(kindId, days) {
+    try {
+      var json = GoombaBot.http.getJson(GoombaBotConfig.endpoints.marketPriceHistory + "?kind_id=" + kindId + "&days=" + (days || 3));
+      var points = GoombaBot.http.toArray(extractField(json, ["points"]) || json);
+      if (!points || !points.length) return null;
+      var lows = [], highs = [], closes = [];
+      for (var i = 0; i < points.length; i++) {
+        var lo = extractField(points[i], ["low"]);
+        var hi = extractField(points[i], ["high"]);
+        var cl = extractField(points[i], ["close"]);
+        if (lo !== null && lo !== undefined) lows.push(Number(lo));
+        if (hi !== null && hi !== undefined) highs.push(Number(hi));
+        if (cl !== null && cl !== undefined) closes.push(Number(cl));
+      }
+      if (!lows.length && !highs.length) return null;
+      var sum = 0;
+      for (var c = 0; c < closes.length; c++) sum += closes[c];
+      return {
+        min: lows.length ? Math.min.apply(null, lows) : null,
+        max: highs.length ? Math.max.apply(null, highs) : null,
+        avg: closes.length ? Math.round(sum / closes.length) : null
+      };
+    } catch (e) {
+      GoombaBot.log("시세 history 조회 실패: " + e);
+      return null;
+    }
+  }
+
+  /** ⚠️ 2026-08-23 정정: 처음엔 "숏소드" 같은 밋밋한 이름이 카탈로그에 그대로 있는
+   * 줄 알았는데, 사용자가 !시세 숏소드/!시세 페리도트 네크리스로 직접 확인해준 결과
+   * 실제로는 "해연의 숏소드ZZ", "잔영의 페리도트 네크리스ZZ"처럼 세트명이 아이템
+   * 이름 자체에 접두사로 붙어있었다(뒤에 붙는 접미사가 항상 "ZZ"인지는 확정 못해서
+   * 접두사만 정확히 보고 접미사는 안 가림). 그래서 baseItems는 세트마다 따로 두지
+   * 않고 전부 공유하며, 실제 검색은 "{세트명}의 " 접두사로 시작하는 아이템만 골라서
+   * 그 나머지 부분이 어떤 baseItem으로 시작하는지 본다. */
+  function findMarketSet(name) {
+    for (var i = 0; i < MARKET_SETS.sets.length; i++) {
+      if (MARKET_SETS.sets[i] === name) return name;
+    }
+    return null;
+  }
+
+  /** 세트명 하나에 대해, 카탈로그에서 "{세트명}의 {baseItem}..." 형태로 시작하는
+   * 아이템을 전부 찾아서 슬롯별로 분류한다. 슬롯별 최저가(best)와 슬롯별 전체
+   * 매칭 목록(matches, 화면에 다 보여줄 때 씀)을 함께 돌려준다. */
+  function findSetItems(catalog, setName) {
+    var prefix = setName + "의 ";
+    var bySlot = {};
+    for (var s = 0; s < MARKET_SETS.slotOrder.length; s++) {
+      bySlot[MARKET_SETS.slotOrder[s]] = { best: null, bestPrice: null, matches: [] };
+    }
+    for (var i = 0; i < catalog.length; i++) {
+      var itemName = String(extractField(catalog[i], ["name", "title"]));
+      if (itemName.indexOf(prefix) !== 0) continue;
+      var remainder = itemName.substring(prefix.length); // 예: "숏소드ZZ"
+      for (var sl = 0; sl < MARKET_SETS.slotOrder.length; sl++) {
+        var slotName = MARKET_SETS.slotOrder[sl];
+        var baseList = MARKET_SETS.baseItems[slotName] || [];
+        var matchedBase = false;
+        for (var b = 0; b < baseList.length; b++) {
+          if (remainder.indexOf(baseList[b]) === 0) { matchedBase = true; break; }
+        }
+        if (!matchedBase) continue;
+        var bucket = bySlot[slotName];
+        bucket.matches.push(catalog[i]);
+        var price = Number(extractField(catalog[i], ["min_price", "minPrice"]) || 0);
+        if (bucket.best === null || price < bucket.bestPrice) { bucket.best = catalog[i]; bucket.bestPrice = price; }
+        break; // 이 아이템은 이 슬롯으로 확정 - 다음 카탈로그 아이템으로
+      }
+    }
+    return bySlot;
+  }
+
+  /** "!시세 해연"처럼 세트명이 들어왔을 때 세트 하나의 슬롯별(무기/투구/상의/...)
+   * 최저가 요약 + 후보 장비 전체 목록을 한 번에 보여준다(요청받은 "해연 무기 시세"
+   * 예시 화면 형식 재현). */
+  function renderMarketSet(setName) {
+    var catalog = P.getMarketCatalog();
+    var bySlot = findSetItems(catalog, setName);
+    var lines = [F.emoji.market + " " + setName + " 시세", "Data based on 모비라이프 OpenAPI", "", "💰 최저가 검색"];
+    var allMatches = [];
+    for (var s = 0; s < MARKET_SETS.slotOrder.length; s++) {
+      var slotName = MARKET_SETS.slotOrder[s];
+      var bucket = bySlot[slotName];
+      allMatches = allMatches.concat(bucket.matches);
+      if (bucket.best) {
+        var bn = String(extractField(bucket.best, ["name", "title"]));
+        var bp = GoombaBot.format.number(Number(extractField(bucket.best, ["min_price", "minPrice"]) || 0));
+        lines.push(":: " + slotName + ": " + bn + " " + bp + "데카");
+      } else {
+        lines.push(":: " + slotName + ": 시세 정보 없음");
+      }
+    }
+    lines.push("", "🕒 서버 데이터 갱신 시간: " + formatSyncedAt12h());
+    lines.push("", "📦 관련 전체 장비 최저가" + (allMatches.length ? "" : " (일치하는 품목 없음)"));
+    for (var m = 0; m < allMatches.length; m++) {
+      var item = allMatches[m];
+      var name = String(extractField(item, ["name", "title"]));
+      var price = GoombaBot.format.number(Number(extractField(item, ["min_price", "minPrice"]) || 0));
+      var qty = extractQuantity(item);
+      lines.push("  :: " + name + ": " + price + "데카" + (qty !== null ? " / " + qty + "개 남음" : ""));
+    }
+    return lines.join("\n");
+  }
+
   var SEARCH_LIST_LIMIT = 10;
   function normalizeForExact(s) { return String(s).replace(/\s+/g, ""); }
 
   // ---- !시세 ----
   GoombaBot.registerCommand("시세", {
-    category: "거래소", summary: "거래소 시세 조회", usage: ["!시세 아이템명", "!시세 마력석", "!시세 새로고침"],
+    category: "거래소", summary: "거래소 시세 조회", usage: ["!시세 아이템명", "!시세 마력석", "!시세 해연", "!시세 새로고침"],
     detail: {
-      title: F.emoji.market + " 거래소 시세", examples: ["!시세 켈틱류트", "!시세 마력석"],
+      title: F.emoji.market + " 거래소 시세", examples: ["!시세 켈틱류트", "!시세 마력석", "!시세 해연"],
       features: [
         "이름이 정확히 일치하면 바로 시세를 보여줍니다",
         "최저가/평균가/최고가를 보여줍니다",
-        "시세는 15분마다 자동 갱신됩니다. 급하면 관리자가 !시세 새로고침으로 즉시 갱신할 수 있습니다"
+        "\"해연\"처럼 등록된 세트 이름을 입력하면 무기/투구/상의/하의/장갑/신발/목걸/반지 슬롯별 최저가를 한 번에 보여줍니다",
+        "시세는 2분마다 자동 갱신돼요. 급하면 관리자가 !시세 새로고침으로 바로 갱신할 수 있어요"
       ]
     },
     execute: function (chat) {
@@ -1792,22 +2593,33 @@ GoombaBot.provider = GoombaBot.provider || {};
       // 요청받은 배경: 새 품목이 등록돼도 캐시(15분) 때문에 바로 안 보이는 문제.
       if (String(chat.args[0]) === "새로고침") {
         if (!GoombaBot.isAdmin(chat.author.name)) {
-          chat.reply(F.emoji.warn + " 이 기능은 관리자만 사용할 수 있습니다.");
+          chat.reply(F.emoji.warn + " 이 기능은 관리자만 쓸 수 있어요.");
           return;
         }
         P.resetMarketCatalog();
         var refreshed = P.getMarketCatalog();
         chat.reply(refreshed.length > 0
-          ? F.emoji.ok + " 시세 캐시를 새로고침했습니다 (" + refreshed.length + "건)"
-          : F.emoji.warn + " 새로고침 시도했지만 데이터를 가져오지 못했습니다.");
+          ? F.emoji.ok + " 시세 캐시를 새로고침했어요 (" + refreshed.length + "건)"
+          : F.emoji.warn + " 새로고침해 봤는데 데이터를 못 불러왔어요.");
         return;
       }
 
       var keyword = chat.args.join(" ").trim();
-      if (!keyword) { chat.reply(F.usageBlock(["!시세 아이템명", "!시세 마력석"])); return; }
+      if (!keyword) { chat.reply(F.usageBlock(["!시세 아이템명", "!시세 마력석", "!시세 해연"])); return; }
+
+      // ⚠️ 신규(2026-08-22) - "해연"/"잔영"처럼 market-sets.json에 등록된 세트
+      // 이름이면 슬롯별 최저가 요약 화면으로 바로 연결한다. 처음엔 "!시세세트"라는
+      // 별도 명령어였는데, 사용자가 "!시세 해연"처럼 짧게 되면 좋겠다고 요청해서
+      // !시세 안으로 통합함(별도 명령어는 삭제) - 세트명이 아니면 기존 방식 그대로
+      // 아이템 시세 검색으로 넘어간다(기존 동작 전혀 안 건드림).
+      var setName = findMarketSet(keyword);
+      if (setName) {
+        chat.reply(renderMarketSet(setName));
+        return;
+      }
 
       var catalog = P.getMarketCatalog();
-      if (catalog.length === 0) { chat.reply(F.emoji.warn + " 시세 데이터를 가져오지 못했습니다."); return; }
+      if (catalog.length === 0) { chat.reply(F.emoji.warn + " 시세 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
 
       var normKeyword = normalizeForExact(keyword);
       // 1) 정확 일치를 먼저 빠르게 찾는다(유사검색보다 훨씬 빠름) - "분류: 이름"처럼
@@ -1830,7 +2642,7 @@ GoombaBot.provider = GoombaBot.provider || {};
         // 버그가 있었다 - 부분일치 결과를 실제로 사용하도록 고쳤다.
         var results = P.searchMarket(keyword);
         if (results.length === 0) {
-          chat.reply(F.emoji.error + " 검색 결과가 없습니다.");
+          chat.reply(F.emoji.error + " 검색 결과가 없어요.");
           return;
         }
         if (results.length === 1) {
@@ -1850,14 +2662,18 @@ GoombaBot.provider = GoombaBot.provider || {};
       }
 
       var name = String(extractField(item, ["name", "title"]));
-      // ⚠️ "평균가"/"최고가"는 실제 API에 확인된 필드가 아닐 수 있어서, 있으면 보여주고
-      // 없으면 "정보 없음"으로 정직하게 표시한다(지어내지 않음).
+      // ⚠️ 2026-08-23 정정 - /market/prices(목록) 응답엔 평균가/최고가 필드가 아예
+      // 없다는 게 공식 문서로 확인됨(전에 avg_price/max_price를 찾던 건 존재하지
+      // 않는 필드였음). 대신 kind_id로 /market/prices/history(최근 3일 캔들)를
+      // 한 번 더 불러서 직접 계산한다 - 실패/데이터 없음이면 정직하게 "정보 없음".
+      var kindId = extractField(item, ["kind_id", "kindId"]);
+      var range = (kindId !== null && kindId !== undefined) ? fetchPriceRange(kindId, 3) : null;
       chat.reply([
         F.emoji.market + " " + name + " 시세",
         "",
         F.field("최저가", GoombaBot.format.number(Number(extractField(item, ["min_price", "minPrice"]) || 0)) + " 데카"),
-        F.field("평균가", extractField(item, ["avg_price", "avgPrice", "average_price"]) !== null ? GoombaBot.format.number(Number(extractField(item, ["avg_price", "avgPrice", "average_price"]))) + " 데카" : null),
-        F.field("최고가", extractField(item, ["max_price", "maxPrice"]) !== null ? GoombaBot.format.number(Number(extractField(item, ["max_price", "maxPrice"]))) + " 데카" : null),
+        F.field("평균가(최근 3일)", range && range.avg !== null ? GoombaBot.format.number(range.avg) + " 데카" : null),
+        F.field("최고가(최근 3일)", range && range.max !== null ? GoombaBot.format.number(range.max) + " 데카" : null),
         "",
         F.emoji.clock + " 최근 갱신 : " + formatSyncedAt()
       ].join("\n"));
@@ -1869,7 +2685,440 @@ GoombaBot.provider = GoombaBot.provider || {};
 module.exports = { GoombaBot: GoombaBot };
 
 
-},{"../core/api.js":12,"../core/config.js":14,"../core/format.js":15,"../core/router.js":16}],8:[function(require,module,exports){
+
+
+},{"../core/api.js":15,"../core/config.js":17,"../core/format.js":18,"../core/router.js":19,"../data/market-sets.json":33}],10:[function(require,module,exports){
+
+/**
+ * commands/multiplier.js
+ * -----------------------
+ * !배율 - 딜 기댓값(배율) 계산기.
+ *
+ * ⚠️ 출처/정확도에 대한 정직한 설명:
+ * 이 기능은 마비노기 모바일 커뮤니티에서 쓰이는 다른 카카오톡 봇의
+ * !배율 기능을 참고해서 만들었다. 공식 게임 문서가 아니라, 사용자가 보내준
+ * - 실제 !배율 결과 예시(화법/암흑/검술 3건, 세부정보 숫자까지 포함)
+ * - fmkorea.com에 정리된 "참조 메모용 대미지 계산공식" 커뮤니티 문서
+ * - 사용자가 직접 만든 엑셀(치명추가타 확률 계산기, 스탯 효율표 등)
+ * 이 세 가지를 서로 교차검증해서 역산한 공식이다. 검술 예시 하나는 세부정보의
+ * 모든 중간값(공증/피증/치명타/추가타/강화류/무방비/총 기댓값)까지 소수점 단위로
+ * 정확히 일치하는 걸 확인했지만("확실한 정보만" 원칙에 따라 실측 검증한 값만
+ * 사용), 검증 예시가 3건뿐이라 아직 확인 못 한 케이스(예: 밤의 축복 공증 +15%p가
+ * 정말 모든 직업/상황에서 고정값인지, 미지원 직업 7개 등)가 남아있을 수 있다.
+ *
+ * ⚠️ 아래 상수들은 전부 실제 예시 역산으로 확인된 값이다(추측 아님):
+ *   - 공증 계산 시 인챈트 고정 보너스 6.8%
+ *   - 피증 계산 시 헬리오도트(캐시 보석) 고정 5.4% + 파티 힐러 버프 가정 20%
+ *   - 밤의 축복(밤축) 컬럼은 공증에 고정 +15%p (암흑술사/검술사 두 예시에서 정확히
+ *     동일하게 확인됨 - 어떤 룬을 넣어도 이 값은 변하지 않았음)
+ *   - 무방비 배율은 브익(브레이크+무방비) 상태일 때만 적용, 기본 브레이크 스탯 2500
+ *     + "+60%" 고정 보너스(검술 예시로 확인 - 브레이크 종류별 태그 세분화는 안 함)
+ *   - 콤보강화 고정값 1800/17500
+ *
+ * ⚠️ 안 되는 것(원본 봇도 지원 안 하거나, 근거 부족해서 일부러 안 만든 것):
+ *   - 기사/격투가/전격술사/장궁병/빙결술사/수도사/음유시인 7개 직업(원본 봇 자체가 미지원)
+ *   - "💡 최적 세팅 제안"(스탯 배분 최적화) - 원본 봇의 최적화 로직을 알 수 있는
+ *     자료가 없어서 추측으로 만들지 않음
+ *   - 직피/지피(스킬 자체 계수 강화, H항)나 정밀 최종대미지(L항 전체) - 원본 봇도
+ *     "제 판단으로 반영해야만 하는 것만 넣는다"고 밝힌 부분이라 재현 근거가 약함
+ */
+
+var GoombaBot = require("../core/config.js").GoombaBot;
+require("../core/format.js");
+require("../core/router.js");
+
+var RUNES = require("../data/multiplier-runes.json").룬;
+var ITEMS_BUFFS_FILE = require("../data/multiplier-items-buffs.json");
+var JOB_PASSIVES = require("../data/multiplier-job-passives.json");
+
+(function () {
+  var F = GoombaBot.format;
+
+  // ---- 룬 + 아이템/버프를 하나의 검색 대상으로 합침 (겹치는 이름 없음 확인됨) ----
+  var ITEM_DB = {};
+  (function () {
+    for (var rk in RUNES) { if (RUNES.hasOwnProperty(rk)) ITEM_DB[rk] = RUNES[rk]; }
+    var ib = ITEMS_BUFFS_FILE.아이템버프;
+    for (var ik in ib) { if (ib.hasOwnProperty(ik)) ITEM_DB[ik] = ib[ik]; }
+  })();
+
+  var MANUAL_STAT_NAMES = ["공증", "피증", "연피", "강피", "치확", "치피", "추확", "브익브레이크"];
+  var MANUAL_STAT_ALIAS = { "연피": "연타피해", "강피": "강타피해" };
+
+  var SUPPORTED_JOBS = ["화법", "암흑", "힐러", "검술", "궁수", "사제", "악사", "도적", "전사", "듀블", "석궁", "댄서", "댄서다수", "대검", "미선택"];
+  var UNSUPPORTED_JOB_NOTE = "기사/격투가/전격술사/장궁병/빙결술사/수도사/음유시인은 아직 지원하지 않습니다(근거 데이터 부족).";
+
+  var STAT_TOKEN_MAP = { "연": "연타강화", "강": "강타강화", "치": "치명타", "추": "추가타", "스": "스킬위력" };
+
+  var CONST = {
+    인챈공증: 6.8,
+    헬리오도트피증: 5.4,
+    힐러버프피증: 20,
+    밤축공증보너스: 15,
+    콤보강화값: 1800,
+    콤보강화분모: 17500,
+    브레이크기본값: 2500,
+    브레이크분모: 5250,
+    무방비브익보너스: 60,
+    강화분모: 8500,
+    추가타분모: 13000
+  };
+
+  function colHasNight(col) { return col === "밤축" || col === "브익밤축"; }
+  function colHasBrik(col) { return col === "브익일반" || col === "브익밤축"; }
+  var COLUMNS = ["일반", "밤축", "브익일반", "브익밤축"];
+
+  // ---------------------------------------------------------------------
+  // 입력 파싱
+  // ---------------------------------------------------------------------
+  function parseInput(args) {
+    var rest = [];
+    for (var a = 0; a < args.length; a++) rest.push(String(args[a]));
+
+    var job = "미선택";
+    if (rest.length && SUPPORTED_JOBS.indexOf(rest[0]) !== -1) {
+      job = rest[0];
+      rest = rest.slice(1);
+    }
+
+    var baseStats = { 연타강화: 0, 강타강화: 0, 치명타: 0, 추가타: 0, 스킬위력: 0 };
+    var includedNames = [];
+    var excludedTokens = [];
+    var manualInputs = [];
+    var selectedItems = [];
+
+    for (var i = 0; i < rest.length; i++) {
+      var token = rest[i];
+      if (!token) continue;
+
+      var statMatch = token.match(/^(연|강|치|추|스)(\d+(\.\d+)?)$/);
+      if (statMatch) {
+        baseStats[STAT_TOKEN_MAP[statMatch[1]]] = parseFloat(statMatch[2]);
+        continue;
+      }
+
+      var manualMatch = token.match(/^(상시|밤축|브익)([가-힣]+)(-?\d+(\.\d+)?)$/);
+      if (manualMatch && MANUAL_STAT_NAMES.indexOf(manualMatch[2]) !== -1) {
+        var statName = MANUAL_STAT_ALIAS[manualMatch[2]] || manualMatch[2];
+        manualInputs.push({ scope: manualMatch[1], stat: statName, value: parseFloat(manualMatch[3]) });
+        includedNames.push(token);
+        continue;
+      }
+
+      var tier = 0;
+      var lookupKey = token;
+      var last = token.charAt(token.length - 1);
+      if ((last === "0" || last === "1" || last === "2") && ITEM_DB.hasOwnProperty(token.slice(0, -1))) {
+        lookupKey = token.slice(0, -1);
+        tier = parseInt(last, 10);
+      } else if (!ITEM_DB.hasOwnProperty(token)) {
+        lookupKey = null;
+      }
+
+      if (lookupKey && ITEM_DB.hasOwnProperty(lookupKey)) {
+        selectedItems.push({ key: lookupKey, tier: tier, data: ITEM_DB[lookupKey], raw: token });
+        includedNames.push(token);
+        continue;
+      }
+
+      excludedTokens.push(token);
+    }
+
+    return {
+      job: job, baseStats: baseStats, selectedItems: selectedItems,
+      manualInputs: manualInputs, includedNames: includedNames, excludedTokens: excludedTokens
+    };
+  }
+
+  function tierValue(arr, tier) {
+    if (!arr || !arr.length) return 0;
+    var idx = tier < arr.length ? tier : arr.length - 1;
+    return Number(arr[idx]) || 0;
+  }
+
+  // ---------------------------------------------------------------------
+  // 컬럼별 스탯 합산 + 계산
+  // ---------------------------------------------------------------------
+  function aggregate(parsed, col) {
+    var totals = {};
+    function add(stat, value) { totals[stat] = (totals[stat] || 0) + value; }
+
+    for (var i = 0; i < parsed.selectedItems.length; i++) {
+      var it = parsed.selectedItems[i];
+      var d = it.data;
+      if (d.상시) { for (var s1 in d.상시) { if (d.상시.hasOwnProperty(s1)) add(s1, tierValue(d.상시[s1], it.tier)); } }
+      if (colHasNight(col) && d.밤축) { for (var s2 in d.밤축) { if (d.밤축.hasOwnProperty(s2)) add(s2, tierValue(d.밤축[s2], it.tier)); } }
+      if (colHasBrik(col) && d.브익) { for (var s3 in d.브익) { if (d.브익.hasOwnProperty(s3)) add(s3, tierValue(d.브익[s3], it.tier)); } }
+    }
+
+    for (var m = 0; m < parsed.manualInputs.length; m++) {
+      var mi = parsed.manualInputs[m];
+      if (mi.scope === "상시") add(mi.stat, mi.value);
+      else if (mi.scope === "밤축" && colHasNight(col)) add(mi.stat, mi.value);
+      else if (mi.scope === "브익" && colHasBrik(col)) add(mi.stat, mi.value);
+    }
+
+    var passive = (JOB_PASSIVES[parsed.job] && JOB_PASSIVES[parsed.job].stats) || {};
+    for (var p in passive) { if (passive.hasOwnProperty(p)) add(p, passive[p]); }
+
+    return totals;
+  }
+
+  function computeColumn(parsed, col) {
+    var t = aggregate(parsed, col);
+    var s = parsed.baseStats;
+
+    var 공증 = (t.공증 || 0) + CONST.인챈공증 + (colHasNight(col) ? CONST.밤축공증보너스 : 0);
+
+    var 스킬피증합 = t.스킬피증 || 0;
+    var 피증기본 = ((1 + s.스킬위력 / CONST.강화분모) * (1 + 스킬피증합 / 100) - 1) * 100;
+    var 피증 = 피증기본 + (t.피증 || 0) + CONST.헬리오도트피증 + CONST.힐러버프피증;
+
+    var 치확 = Math.min(100, (0.5 - 1 / (2 + s.치명타 / 1000)) * 100 + (t.치확 || 0));
+    var 치피 = t.치피 || 0;
+    var 치명타배율 = (1.4 + s.치명타 / 5000) * (1 + 치피 / 100);
+    var 치댓값 = 1 + (치확 / 100) * (치명타배율 - 1);
+
+    var 추확 = Math.min(100, ((1 + s.추가타 / CONST.추가타분모) * (1 + (t.추확 || 0) / 100) - 1) * 100);
+    var 추가대미지1 = t.추가타시추가대미지 || 0;
+    var 추가대미지2 = t.공격시추가대미지 || 0;
+    var 추댓값 = 1 + (추확 / 100) * (1 + 추가대미지1 / 100) + 추가대미지2 / 100;
+
+    var 연타배율 = ((1 + s.연타강화 / CONST.강화분모) * (1 + (t.연타피해 || 0) / 100) - 1) * 100;
+    var 강타배율 = ((1 + s.강타강화 / CONST.강화분모) * (1 + (t.강타피해 || 0) / 100) - 1) * 100;
+    var 강화류배율 = 1 + 연타배율 / 100 + 강타배율 / 100 + CONST.콤보강화값 / CONST.콤보강화분모;
+
+    var 무방비배율 = 1;
+    if (colHasBrik(col)) {
+      var 브레이크값 = CONST.브레이크기본값 + (t.브익브레이크 || 0);
+      무방비배율 = (1 + 브레이크값 / CONST.브레이크분모) * (1 + (t.무방비피해 || 0) / 100) + CONST.무방비브익보너스 / 100;
+    }
+
+    var 이속증가 = t.이속증가 || 0;
+    var 상시최종 = t.상시최종대미지증가 || 0;
+    var 특수최종 = 0; // 현재 보유 데이터엔 이 항목을 주는 아이템이 없음(생기면 추가)
+
+    var 총기댓값 = (1 + 공증 / 100) * (1 + 피증 / 100) * 치댓값 * 추댓값 * 강화류배율 * 무방비배율 * (1 + 상시최종 / 100) * (1 + 특수최종 / 100);
+
+    return {
+      공증: 공증, 피증: 피증, 치확: 치확, 치피: 치피, 치명타배율: 치명타배율, 치댓값: 치댓값,
+      추확: 추확, 추가대미지1: 추가대미지1, 추가대미지2: 추가대미지2, 추댓값: 추댓값,
+      연타배율: 연타배율, 강타배율: 강타배율, 강화류배율: 강화류배율,
+      무방비배율: 무방비배율, 이속증가: 이속증가, 상시최종: 상시최종, 특수최종: 특수최종,
+      총기댓값: 총기댓값
+    };
+  }
+
+  // ---------------------------------------------------------------------
+  // 출력 포맷
+  // ---------------------------------------------------------------------
+  function pct(n, decimals) { return (isFinite(n) ? n.toFixed(decimals) : "0") + "%"; }
+  function pctBig(n) { return Math.round(n * 100) + "%"; } // 배율값(1.523 등)을 "152300%"가 아니라 % 표기로
+
+  function fourCol(results, field, fmt, sep) {
+    var parts = [];
+    for (var i = 0; i < COLUMNS.length; i++) parts.push(fmt(results[COLUMNS[i]][field]));
+    return parts.join(sep || " . ");
+  }
+
+  function itemOptionLine(item) {
+    var d = item.data;
+    var parts = [];
+    function statsText(scope) {
+      var obj = d[scope];
+      if (!obj) return null;
+      var out = [];
+      for (var k in obj) { if (obj.hasOwnProperty(k)) out.push(k + " " + tierValue(obj[k], item.tier) + "%"); }
+      return out.length ? out.join(", ") : null;
+    }
+    var s상시 = statsText("상시");
+    if (s상시) parts.push(s상시);
+    var s밤축 = statsText("밤축");
+    if (s밤축) parts.push("(밤축) " + s밤축);
+    var s브익 = statsText("브익");
+    if (s브익) parts.push("(브익) " + s브익);
+    return item.raw + " : " + (parts.length ? parts.join(" / ") : "(수치 없음)");
+  }
+
+  function buildResult(chat) {
+    var parsed = parseInput(chat.args);
+    var results = {};
+    for (var c = 0; c < COLUMNS.length; c++) results[COLUMNS[c]] = computeColumn(parsed, COLUMNS[c]);
+
+    var authorName = (chat.author && chat.author.name) ? String(chat.author.name) : "익명";
+    var passive = JOB_PASSIVES[parsed.job];
+    var lines = [];
+
+    lines.push(F.emoji.calc + " " + authorName + " 님의 배율 계산 결과");
+    lines.push("");
+    lines.push("🎭 클래스 : [" + parsed.job + "] " + ((passive && passive.raw) ? passive.raw : "패시브 없음"));
+    var statParts = [];
+    for (var stKey in STAT_TOKEN_MAP) { if (STAT_TOKEN_MAP.hasOwnProperty(stKey)) statParts.push(stKey + parsed.baseStats[STAT_TOKEN_MAP[stKey]]); }
+    lines.push("📈 스탯 : " + statParts.join(" "));
+    lines.push("✅ 계산포함룬: " + (parsed.includedNames.length ? parsed.includedNames.join(", ") : "없음"));
+    lines.push("❌ 미포함룬: " + (parsed.excludedTokens.length ? parsed.excludedTokens.join(", ") : "없음"));
+    lines.push("    • 룬명에 공백을 넣으면 포함이 안됩니다.");
+    lines.push("    • 입력가능 룬/버프/템 목록: !배율입력정보, !배율가이드");
+
+    lines.push("");
+    lines.push("🧾 결과 요약 (일반 / 밤축 / 브익일반 / 브익밤축)");
+    lines.push("  💥 치확 : " + fourCol(results, "치확", function (v) { return v.toFixed(2) + "%"; }));
+    lines.push("  ❄️ 추확 : " + fourCol(results, "추확", function (v) { return v.toFixed(2) + "%"; }));
+    lines.push("  ⚔️ 총 기댓값 : " + fourCol(results, "총기댓값", function (v) { return Math.round(v * 100) + "%"; }));
+
+    lines.push("‼️ 치확, 추확 100% 넘을 경우 100%로 계산됩니다.");
+    lines.push("    직피, 지피, 스킬계수강화, 정밀 최종대미지(L항)는 고려되지 않은 근사치입니다.");
+    lines.push("    브익브레이크는 내 브레이크 스탯에서 " + CONST.브레이크기본값 + " 뺀 만큼을 \"브익브레이크\" 수동입력에 넣어야 합니다.");
+
+    var noteLines = [];
+    for (var n = 0; n < parsed.selectedItems.length; n++) {
+      var it = parsed.selectedItems[n];
+      if (it.data.note) noteLines.push("• " + it.key + ": " + it.data.note);
+    }
+    if (noteLines.length) {
+      lines.push("");
+      lines.push("⚠️ 특이사항");
+      for (var nl = 0; nl < noteLines.length; nl++) lines.push(" " + noteLines[nl]);
+    }
+
+    lines.push("------------------------------");
+    lines.push("⚙️ 세부정보 (일반 / 밤축 / 브익일반 / 브익밤축)");
+    if (parsed.selectedItems.length) {
+      lines.push("반영한 룬 옵션 정보");
+      for (var oi = 0; oi < parsed.selectedItems.length; oi++) lines.push(itemOptionLine(parsed.selectedItems[oi]));
+    }
+    lines.push("공증 수치 : " + fourCol(results, "공증", function (v) { return v.toFixed(2) + "%"; }));
+    lines.push("(공증수치 계산식 : 룬공증%+클래스패시브공증%+인챈" + CONST.인챈공증 + "%" + " + 밤축시 " + CONST.밤축공증보너스 + "%)");
+    lines.push("피증 수치 : " + fourCol(results, "피증", function (v) { return v.toFixed(2) + "%"; }));
+    lines.push("(피증수치 계산식 : (1+스위/" + CONST.강화분모 + ")*(1+스킬피증%)-1+룬피증%+클래스패시브피증%+헬리" + CONST.헬리오도트피증 + "%+힐러" + CONST.힐러버프피증 + "%)");
+    lines.push("치명타 확률 : " + fourCol(results, "치확", function (v) { return v.toFixed(1) + "%"; }));
+    lines.push("치명타 배율 : " + fourCol(results, "치명타배율", function (v) { return Math.round(v * 100) + "%"; }));
+    lines.push("치명타 기댓값 : " + fourCol(results, "치댓값", function (v) { return Math.round(v * 100) + "%"; }));
+    lines.push("추가타 확률(A) : " + fourCol(results, "추확", function (v) { return v.toFixed(1) + "%"; }));
+    lines.push("추가 대미지1(B) : " + fourCol(results, "추가대미지1", function (v) { return Math.round(v) + "%"; }));
+    lines.push("추가 대미지2(C) : " + fourCol(results, "추가대미지2", function (v) { return Math.round(v) + "%"; }));
+    lines.push("추가타 기댓값 : " + fourCol(results, "추댓값", function (v) { return Math.round(v * 100) + "%"; }));
+    lines.push("(기댓값 계산식 : 1+A*(1+B)+C)");
+    lines.push("연타 배율(A) : " + fourCol(results, "연타배율", function (v) { return Math.round(v) + "%"; }));
+    lines.push("강타 배율(B) : " + fourCol(results, "강타배율", function (v) { return Math.round(v) + "%"; }));
+    lines.push("강화류 배율 : " + fourCol(results, "강화류배율", function (v) { return Math.round(v * 100) + "%"; }));
+    lines.push("(배율 계산식 : 1+A+B+" + CONST.콤보강화값 + "(콤강)/" + CONST.콤보강화분모 + ")");
+    lines.push("무방비 배율 : " + fourCol(results, "무방비배율", function (v) { return Math.round(v * 100) + "%"; }));
+    lines.push("(무방비 계산식 : (1+" + CONST.브레이크기본값 + "(브레이크)/" + CONST.브레이크분모 + ")*(1+무방비피해%)+" + CONST.무방비브익보너스 + "% , 브레이크스탯 수동입력 시 " + CONST.브레이크기본값 + "+수동입력값)");
+    lines.push("이속 증가 : " + fourCol(results, "이속증가", function (v) { return Math.round(v) + "%"; }));
+    lines.push("상시최종대미지증가 : " + fourCol(results, "상시최종", function (v) { return v.toFixed(2) + "%"; }));
+    lines.push("특수최종대미지증가 : " + fourCol(results, "특수최종", function (v) { return v.toFixed(2) + "%"; }));
+    lines.push("총 기댓값 : " + fourCol(results, "총기댓값", function (v) { return Math.round(v * 100) + "%"; }, " / "));
+    lines.push("계산식 : 공*피*치댓값*추댓값*강화류배율*무방비*상시최종대미지증가*특수최종대미지증가");
+
+    return lines.join("\n");
+  }
+
+  function multiplierExecute(chat) {
+    if (!chat.args || chat.args.length === 0) {
+      chat.reply(F.usageBlock([
+        "!배율 [직업] [연N 강N 치N 추N 스N] [룬/버프이름...]",
+        "예) !배율 검술 연7061 강3806 치9236 추2888 스3332 타오르는영광 해방 잠들지않는불반",
+        "직업 목록: " + SUPPORTED_JOBS.join(", "),
+        UNSUPPORTED_JOB_NOTE,
+        "자세한 건 !배율가이드, 입력 가능한 룬/버프 전체 목록은 !배율입력정보"
+      ]));
+      return;
+    }
+    chat.reply(buildResult(chat));
+  }
+
+  function guideExecute(chat) {
+    var lines = [
+      "📋 배율 계산기 사용법",
+      "",
+      "!배율 [직업] [스탯...] [룬/버프이름...]",
+      "",
+      F.emoji.warn + " 스탯 입력",
+      "  연[숫자] = 연타강화, 강[숫자] = 강타강화, 치[숫자] = 치명타, 추[숫자] = 추가타, 스[숫자] = 스킬위력",
+      "  예) 연7061 강3806 치9236 추2888 스3332",
+      "",
+      F.emoji.warn + " 룬/버프/아이템 입력",
+      "  이름을 공백 없이 그대로 입력합니다. 룬은 이름 끝에 0/1/2를 붙이면 해당 단계(1강/2강/3강 등) 수치를 씁니다(생략하면 0단계).",
+      "  예) 죽음1, 해방, 타오르는영광궁반",
+      "  전체 목록은 !배율입력정보 참고",
+      "",
+      F.emoji.warn + " 수동 스탯 입력",
+      "  (상시|밤축|브익)(스탯명)(수치) 형식. 지원 스탯명: " + MANUAL_STAT_NAMES.join(", "),
+      "  예) 상시공증10, 밤축피증5, 브익치확15, 브익브레이크1300(브레이크 스탯이 " + CONST.브레이크기본값 + "보다 많은 만큼)",
+      "",
+      F.emoji.warn + " 지원 직업",
+      "  " + SUPPORTED_JOBS.join(", "),
+      "  " + UNSUPPORTED_JOB_NOTE,
+      "",
+      F.emoji.warn + " 결과는 일반 / 밤축(밤의 축복) / 브익일반(브레이크+무방비) / 브익밤축 4가지 상황을 동시에 보여줍니다."
+    ];
+    chat.reply(lines.join("\n"));
+  }
+
+  function inputInfoExecute(chat) {
+    var blocks = [];
+
+    var jobBlockLines = ["🎭 직업 패시브"];
+    for (var j = 0; j < SUPPORTED_JOBS.length; j++) {
+      var jk = SUPPORTED_JOBS[j];
+      var jp = JOB_PASSIVES[jk];
+      jobBlockLines.push(jk + " : " + ((jp && jp.raw) ? jp.raw : "패시브 없음"));
+    }
+    jobBlockLines.push(UNSUPPORTED_JOB_NOTE);
+    blocks.push(jobBlockLines.join("\n"));
+
+    var itemNames = [];
+    for (var key in ITEM_DB) { if (ITEM_DB.hasOwnProperty(key)) itemNames.push(key); }
+    itemNames.sort();
+    var itemBlockLines = ["🔮 룬/버프/아이템 목록 (" + itemNames.length + "개, 끝에 0/1/2 붙이면 단계 선택)"];
+    for (var it = 0; it < itemNames.length; it++) itemBlockLines.push("• " + itemNames[it]);
+    blocks.push(itemBlockLines.join("\n"));
+
+    blocks.push("✍️ 수동 스탯 입력: (상시|밤축|브익)(스탯명)(수치) - 지원 스탯명: " + MANUAL_STAT_NAMES.join(", "));
+
+    var chunks = F.chunkLines(blocks, 1500);
+    for (var c = 0; c < chunks.length; c++) {
+      chat.reply(chunks[c].join("\n\n"));
+    }
+  }
+
+  GoombaBot.registerCommand("배율", {
+    category: "정보", summary: "직업/스탯/룬으로 딜 기댓값(배율) 계산 (실험적 기능)",
+    usage: ["!배율 검술 연7061 강3806 치9236 추2888 스3332 타오르는영광 해방"],
+    detail: {
+      title: F.emoji.calc + " 배율 계산기",
+      examples: ["!배율 검술 연7061 강3806 치9236 추2888 스3332 타오르는영광 해방"],
+      features: [
+        "직업/스탯/룬·버프 이름을 입력하면 일반/밤축/브익일반/브익밤축 4가지 상황의 딜 기댓값을 계산합니다",
+        "!배율가이드 - 입력 방법 자세히 안내",
+        "!배율입력정보 - 입력 가능한 직업/룬/버프 전체 목록"
+      ]
+    },
+    execute: multiplierExecute
+  });
+
+  GoombaBot.registerCommand("배율가이드", {
+    category: "정보", summary: "!배율 사용법 안내",
+    usage: ["!배율가이드"],
+    detail: { title: F.emoji.calc + " 배율 계산기 가이드", examples: ["!배율가이드"], features: ["!배율 입력 형식(스탯/룬/수동입력)을 자세히 안내합니다"] },
+    execute: guideExecute
+  });
+
+  GoombaBot.registerCommand("배율입력정보", {
+    category: "정보", summary: "!배율에 입력 가능한 직업/룬/버프 전체 목록",
+    usage: ["!배율입력정보"],
+    detail: { title: F.emoji.calc + " 배율 입력 정보", examples: ["!배율입력정보"], features: ["직업 패시브 목록과 룬/버프/아이템 전체 목록을 보여줍니다"] },
+    execute: inputInfoExecute
+  });
+
+  // 테스트/디버깅용 - main.js.b64 밖에서(mock_test.js) 계산 로직만 직접 검증할 때 사용
+  GoombaBot._multiplierInternal = { parseInput: parseInput, computeColumn: computeColumn, aggregate: aggregate };
+})();
+
+module.exports = { GoombaBot: GoombaBot };
+
+},{"../core/config.js":17,"../core/format.js":18,"../core/router.js":19,"../data/multiplier-items-buffs.json":34,"../data/multiplier-job-passives.json":35,"../data/multiplier-runes.json":36}],11:[function(require,module,exports){
 
 /**
  * commands/officialnews.js
@@ -2034,8 +3283,8 @@ GoombaBot.provider = GoombaBot.provider || {};
   // 덮어써져서 사라지는 걸 방지). commands/maintenance.js에서 이 함수들을 불러서 쓴다.
   GoombaBot.officialNews.handleToggleSub = function (chat, key, label) {
     var sub = String(chat.args[0] || "");
-    if (sub === "켜기") { setRoomSetting(chat.room.name, key, true); chat.reply(F.emoji.ok + " 이 방에서 공식 " + label + " 자동알림을 켰습니다."); return true; }
-    if (sub === "끄기") { setRoomSetting(chat.room.name, key, false); chat.reply(F.emoji.ok + " 이 방에서 공식 " + label + " 자동알림을 껐습니다."); return true; }
+    if (sub === "켜기") { setRoomSetting(chat.room.name, key, true); chat.reply(F.emoji.ok + " 이 방에서 공식 " + label + " 자동알림을 켰어요."); return true; }
+    if (sub === "끄기") { setRoomSetting(chat.room.name, key, false); chat.reply(F.emoji.ok + " 이 방에서 공식 " + label + " 자동알림을 껐어요."); return true; }
     return false; // 켜기/끄기가 아니면 처리 안 함 - 호출부(기존 명령어)가 원래 하던 동작을 마저 하면 됨
   };
 
@@ -2049,7 +3298,7 @@ GoombaBot.provider = GoombaBot.provider || {};
 
     var notices = GoombaBot.provider.getOfficialNotices();
     if (notices.length === 0) {
-      chat.reply(F.emoji.warn + " 지금 공식 공지 데이터를 하나도 못 가져왔습니다(파싱 실패 또는 0건). !진단 11로 원인을 확인해주세요.");
+      chat.reply(F.emoji.warn + " 공식 공지를 못 불러오고 있어요. 관리자에게 알려 주세요");
       return true;
     }
 
@@ -2065,7 +3314,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     if (key === "점검") {
       var maint = null;
       for (var i = 0; i < notices.length; i++) { if (isMaintenanceTitle(notices[i].title)) { maint = notices[i]; break; } }
-      if (!maint) { chat.reply(F.emoji.warn + " 지금 목록에 점검 관련 공지가 없어서 테스트 미리보기를 만들 수 없습니다."); return true; }
+      if (!maint) { chat.reply(F.emoji.warn + " 지금 목록에 점검 관련 공지가 없어서 테스트 미리보기를 만들 수 없어요."); return true; }
       var range = extractTimeRange(maint.title);
       var lines = [
         (isEmergencyTitle(maint.title) ? "\uD83D\uDEA8 긴급 점검" : "\uD83D\uDEA8 서버 점검 시작") + " (테스트 미리보기)",
@@ -2084,13 +3333,13 @@ GoombaBot.provider = GoombaBot.provider || {};
     category: "공지", summary: "공식 홈페이지 최근 이벤트 목록 / 자동알림 켜기·끄기", usage: ["!이벤트", "!이벤트 켜기", "!이벤트 끄기"],
     detail: {
       title: "\uD83C\uDF89 이벤트", examples: ["!이벤트", "!이벤트 켜기"],
-      features: ["최근 이벤트 5개를 보여줍니다", "!이벤트 켜기/끄기로 이 방에서 새 이벤트 자동알림을 받을지 정할 수 있습니다"]
+      features: ["최근 이벤트 5개를 보여줘요", "!이벤트 켜기/끄기로 이 방에서 새 이벤트 자동알림을 받을지 정할 수 있어요"]
     },
     execute: function (chat) {
       if (GoombaBot.officialNews.handleToggleSub(chat, "이벤트", "이벤트")) return;
 
       var items = P.getOfficialEvents();
-      if (items.length === 0) { chat.reply(F.emoji.warn + " 이벤트 목록을 가져오지 못했습니다."); return; }
+      if (items.length === 0) { chat.reply(F.emoji.warn + " 이벤트 목록을 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
       var lines = [];
       for (var i = 0; i < Math.min(items.length, 5); i++) lines.push("▸ " + items[i].title);
       chat.reply(F.box("\uD83C\uDF89 최근 이벤트", lines));
@@ -2102,11 +3351,11 @@ GoombaBot.provider = GoombaBot.provider || {};
     category: "공지", summary: "공식 홈페이지 최근 업데이트(패치노트) 목록", usage: ["!패치"],
     detail: {
       title: "\uD83D\uDCD6 패치노트", examples: ["!패치"],
-      features: ["최근 업데이트(패치노트) 5개의 제목과 링크를 보여줍니다", "본문 자동 요약은 상세페이지 구조 확인 후 다음 업데이트에서 추가 예정입니다"]
+      features: ["최근 업데이트(패치노트) 5개의 제목과 링크를 보여줘요", "본문 자동 요약은 상세페이지 구조를 확인한 뒤 다음 업데이트에서 추가할게요"]
     },
     execute: function (chat) {
       var items = P.getOfficialUpdates();
-      if (items.length === 0) { chat.reply(F.emoji.warn + " 업데이트 목록을 가져오지 못했습니다."); return; }
+      if (items.length === 0) { chat.reply(F.emoji.warn + " 업데이트 목록을 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
       var lines = [];
       for (var i = 0; i < Math.min(items.length, 5); i++) {
         lines.push(items[i].title);
@@ -2272,7 +3521,9 @@ GoombaBot.provider = GoombaBot.provider || {};
 
 module.exports = { GoombaBot: GoombaBot };
 
-},{"../core/api.js":12,"../core/config.js":14,"../core/format.js":15,"../core/router.js":16}],9:[function(require,module,exports){
+
+
+},{"../core/api.js":15,"../core/config.js":17,"../core/format.js":18,"../core/router.js":19}],12:[function(require,module,exports){
 
 /**
  * commands/resistance.js
@@ -2283,10 +3534,19 @@ module.exports = { GoombaBot: GoombaBot };
  * ⚠️ 공식 출처: 나무위키 "마비노기 모바일/능력치" 문서에 문서화된 공식
  * (Nexon 공식 발표 자료가 아니라 커뮤니티 문서) - 참고용으로만 사용.
  *   공격 최종대미지: 저항<압력 → 0.5^((압력-저항)/1000) | 저항=압력 → 100%
- *                    | 저항>압력 → 1.4-0.4*0.5^((저항-압력)/10000)
+ *                    | 저항>압력 → 1.5-0.5*0.5^((저항-압력)/4000)
  *   피격 최종대미지: 저항<압력 → 1+(((압력-저항)/1000)^0.75) | 저항>=압력 → 100%
  * 두 값(내 마도 저항, 콘텐츠의 마도 압력)이 둘 다 있어야 계산할 수 있다 -
  * 값 하나만으로는 계산이 안 되는 공식이라 인자 2개가 필수다.
+ *
+ * ⚠️ 2026-08-26 수정 - "저항>압력"(초과) 구간 공식이 08.13 패치로 바뀐 것으로
+ * 확인됨(기존 1.4-0.4*0.5^(초과/10000), 최대 +40% → 신규 1.5-0.5*0.5^(초과/4000),
+ * 최대 +50%). 사용자가 보내준 "08.13패치 반영" 실제 출력 예시(저항=8534)의 7개
+ * 지점(매어 +31.8%, 지옥1 +25.6%, 지옥2 +10.3%, 예상마저컷 8600 -4.5%,
+ * 예상마저컷 10000 -63.8%, 카브락입문 +32.4%, 카브락어려움 +28.4%)을 신규 공식으로
+ * 역산 검증해서 전부 ±0.05%p 이내로 일치함을 확인 후 반영(무추측 원칙 - 다수
+ * 지점이 정확히 일치해야 공식 변경으로 확정). "저항<압력"(미달) 구간은 그대로
+ * 미변경(확인됨).
  */
 
 var GoombaBot = require("../core/config.js").GoombaBot;
@@ -2299,7 +3559,7 @@ require("../core/router.js");
   function calcAttackFinalDamagePct(resistance, pressure) {
     if (resistance < pressure) return Math.pow(0.5, (pressure - resistance) / 1000) * 100;
     if (resistance === pressure) return 100;
-    return (1.4 - 0.4 * Math.pow(0.5, (resistance - pressure) / 10000)) * 100;
+    return (1.5 - 0.5 * Math.pow(0.5, (resistance - pressure) / 4000)) * 100; // 2026-08-26: 08.13패치로 공식 변경(최대 +40%→+50%), 실기기 예시 7개 지점 검증 완료
   }
   function calcHitFinalDamagePct(resistance, pressure) {
     if (resistance < pressure) return (1 + Math.pow((pressure - resistance) / 1000, 0.75)) * 100;
@@ -2313,14 +3573,16 @@ require("../core/router.js");
 
   // ⚠️ 실기기 스크린샷(ErinnData 사이트 A=4,400/B=7,200 두 지점)으로 역산해서 확정한
   // 콘텐츠별 내부 압력표. 오차 전부 ±0.1%p 이내로 검증됨(공격 최종대미지 공식 기준).
-  // "지옥2~4"/"카브락 어려움"은 ErinnData 사이트에도 "(예상)"으로 표기된 미공개 추정치.
+  // "지옥3~4"/"카브락 어려움"은 ErinnData 사이트에도 "(예상)"으로 표기된 미공개 추정치.
+  // ⚠️ 2026-08-26 - "지옥2"가 실제로 출시됨(사용자 확인). 압력 7200은 사용자가 보내준
+  // "08.13패치 반영" 실제 출력 예시로 재검증(+10.3% 정확히 일치) → estimated 해제.
   var CONTENT_PRESSURES = [
     { key: "abyss_intro", label: "어비스 입문", pressure: 1000 },
     { key: "abyss_hard", label: "어비스 어려움", pressure: 1600 },
     { key: "abyss_veryhard", label: "어비스 매우 어려움", pressure: 2700 },
     { key: "abyss_veryhard2", label: "어비스 매우 어려움 2", pressure: 3000 },
     { key: "abyss_hell1", label: "어비스 지옥1", pressure: 4400 },
-    { key: "abyss_hell2", label: "어비스 지옥2", pressure: 7200, estimated: true },
+    { key: "abyss_hell2", label: "어비스 지옥2", pressure: 7200 },
     { key: "abyss_hell3", label: "어비스 지옥3", pressure: 8600, estimated: true },
     { key: "abyss_hell4", label: "어비스 지옥4", pressure: 10000, estimated: true },
     { key: "kabrak_intro", label: "카브락 입문", pressure: 2500 },
@@ -2328,10 +3590,11 @@ require("../core/router.js");
   ];
   var ERINNDATA_NOTE = "\uD83D\uDCCC 공격 최종대미지(주는 피해)는 ErinnData 계산기 스크린샷으로 검증됨. 피격 최종대미지(받는 피해)는 나무위키 출처라 ErinnData와 대조 확인 전임";
 
-  // ⚠️ "쿠짱봇 스타일" 단일 메시지 출력용 - 지옥2~4처럼 "(예상)" 표기가 붙는 미공개
-  // 콘텐츠는 제외하고, 확정된 7개 콘텐츠만 보여준다(사용자 확정). 카브락 어려움은
-  // 예상치이지만 사용자 예시에 포함되어 있어서 포함하되 "(예상)" 표기는 유지한다.
-  var MAIN_DISPLAY_KEYS = ["abyss_intro", "abyss_hard", "abyss_veryhard", "abyss_veryhard2", "abyss_hell1", "kabrak_intro", "kabrak_hard"];
+  // ⚠️ 단일 메시지 출력용 - 지옥3~4처럼 "(예상)" 표기가 붙는 미공개
+  // 콘텐츠는 제외하고, 확정된 8개 콘텐츠만 보여준다(사용자 확정, 2026-08-26 지옥2
+  // 출시로 7개→8개). 카브락 어려움은 예상치이지만 사용자 예시에 포함되어 있어서
+  // 포함하되 "(예상)" 표기는 유지한다.
+  var MAIN_DISPLAY_KEYS = ["abyss_intro", "abyss_hard", "abyss_veryhard", "abyss_veryhard2", "abyss_hell1", "abyss_hell2", "kabrak_intro", "kabrak_hard"];
   var MAIN_DISPLAY_CONTENTS = [];
   for (var mi = 0; mi < CONTENT_PRESSURES.length; mi++) {
     if (MAIN_DISPLAY_KEYS.indexOf(CONTENT_PRESSURES[mi].key) !== -1) MAIN_DISPLAY_CONTENTS.push(CONTENT_PRESSURES[mi]);
@@ -2361,12 +3624,12 @@ require("../core/router.js");
   }
 
   /**
-   * "쿠짱봇 스타일" 출력 - !마저 [저항](압력 생략, 목표/전체/비교 아님) 전용.
+   * 간단 출력 - !마저 [저항](압력 생략, 목표/전체/비교 아님) 전용.
    * 계산식은 calcAttackFinalDamagePct 그대로 재사용 - 새 공식 없음, 출력 형태만 다름.
    * 분할 전송 없이 한 메시지로 전부 보낸다(사용자 확정). 콘텐츠/목표는 한 줄 표시,
    * 룬 교체 섹션은 현재 대비 증가량(▲)까지 같이 보여준다(사용자 확정).
    */
-  function buildKuzzangStyleReply(resistance) {
+  function buildSimpleStyleReply(resistance) {
     var out = [SECTION_LINE, "\uD83D\uDCCA 마도저항 정보", "\u2694 현재 마도저항", String(resistance), SECTION_LINE];
 
     out.push("\uD83D\uDCC8 최종 대미지");
@@ -2510,11 +3773,11 @@ require("../core/router.js");
 
     var usingDefault = args.length < 2 || isNaN(Number(args[1]));
 
-    // ⚠️ "!마저 [저항]" (압력 생략) 형태일 때만 새 쿠짱봇 스타일 출력 사용.
+    // ⚠️ "!마저 [저항]" (압력 생략) 형태일 때만 새 간단 스타일 출력 사용.
     // "!마저 [저항] [압력]"으로 압력을 직접 지정한 경우는 기존 출력 방식 그대로 유지
     // (사용자 확정: "!마저 [저항] 만 출력 형식 변경").
     if (usingDefault) {
-      chat.reply(buildKuzzangStyleReply(resistance));
+      chat.reply(buildSimpleStyleReply(resistance));
       return;
     }
 
@@ -2546,7 +3809,7 @@ require("../core/router.js");
     detail: {
       title: F.emoji.calc + " 마도 저항 계산기", examples: ["!마도저항 4100", "!마도저항 4100 4700", "!마도저항 목표 4100 4700", "!마도저항 전체 4400", "!마도저항 비교 4400 7200"],
       features: [
-        "!마도저항 [저항]만 넣으면 어비스/카브락 7개 콘텐츠 + 목표(7200/8600/10000) + 8→10성 룬 1~4개 시뮬레이션까지 한 메시지로 전부 보여줍니다",
+        "!마도저항 [저항]만 넣으면 어비스/카브락 8개 콘텐츠(지옥2 포함) + 목표(7200/8600/10000) + 8→10성 룬 1~4개 시뮬레이션까지 한 메시지로 전부 보여줍니다",
         "!마도저항 [저항] [압력]으로 압력을 직접 지정하면 그 콘텐츠 하나만 계산하는 기존 방식 그대로입니다",
         "!마도저항 목표 [현재] [목표]로 현재/목표 저항을 나란히 비교하고 필요한 수치까지 확인할 수 있습니다",
         "!마도저항 전체 [저항]으로 어비스/카브락 전체 콘텐츠(미공개 예상치 포함) 대미지 배율을 확인합니다",
@@ -2568,7 +3831,9 @@ require("../core/router.js");
 module.exports = { GoombaBot: GoombaBot };
 
 
-},{"../core/config.js":14,"../core/format.js":15,"../core/router.js":16}],10:[function(require,module,exports){
+
+
+},{"../core/config.js":17,"../core/format.js":18,"../core/router.js":19}],13:[function(require,module,exports){
 
 /**
  * commands/scroll.js
@@ -2597,6 +3862,7 @@ require("../core/format.js");
 require("../core/router.js");
 
 var SCROLL_QUESTS = require("../data/scroll-quests.json");
+var SCROLL_LEVEL_EXP = require("../data/scroll-level-exp.json");
 
 GoombaBot.provider = GoombaBot.provider || {};
 
@@ -2692,13 +3958,67 @@ GoombaBot.provider = GoombaBot.provider || {};
     return { products: products, exp: exp, materials: materials };
   }
 
+  // ---- 경험치 계산 (수정주의 시트의 레벨별 누적 경험치 데이터 기반) ----
+  var MIN_LEVEL = SCROLL_LEVEL_EXP.levels[0].level;
+  var MAX_LEVEL = SCROLL_LEVEL_EXP.levels[SCROLL_LEVEL_EXP.levels.length - 1].level;
+
+  function getCumulativeExp(level) {
+    for (var i = 0; i < SCROLL_LEVEL_EXP.levels.length; i++) {
+      if (SCROLL_LEVEL_EXP.levels[i].level === level) return SCROLL_LEVEL_EXP.levels[i].cumulative;
+    }
+    return null;
+  }
+
+  /** 목표레벨 누적EXP - 현재레벨 누적EXP = 필요 EXP. 레벨이 데이터 범위 밖이면 null. */
+  function calcExpNeeded(currentLevel, targetLevel) {
+    var cur = getCumulativeExp(currentLevel);
+    var tgt = getCumulativeExp(targetLevel);
+    if (cur === null || tgt === null) return null;
+    return tgt - cur;
+  }
+
+  /**
+   * ⚠️ 계산식(요청 반영) - 필요 스크롤 수 = ceil(필요EXP ÷ (expPerScroll × bonusMultiplier)).
+   * 1차에서는 bonusMultiplier를 인자로 안 넘기면 1(미적용)로 기본 처리된다 - 나중에
+   * 보너스 적용 조건이 확정되면 호출부에서 실제 배율(예: SCROLL_LEVEL_EXP.bonusMultiplier
+   * = 1.33)만 넘기면 되고, 이 함수 자체는 안 바뀐다(계산 로직 분리 요청 반영).
+   */
+  function calcScrollsNeeded(neededExp, expPerScroll, bonusMultiplier) {
+    var mult = bonusMultiplier || 1;
+    return Math.ceil(neededExp / (expPerScroll * mult));
+  }
+
+  /** 특정 스킬의 레벨업 계산 - 그 스킬에 속한 모든 아이템(현재 2개씩)을 전부 계산해서
+   * 돌려주고, 그 중 필요 스크롤 수가 가장 적은 아이템을 recommended로 같이 표시한다. */
+  function calcSkillLevelUp(skill, currentLevel, targetLevel) {
+    var neededExp = calcExpNeeded(currentLevel, targetLevel);
+    if (neededExp === null) return { error: "range" };
+    if (neededExp <= 0) return { error: "notHigher" };
+
+    var items = getItemsBySkill(skill);
+    var results = [];
+    for (var i = 0; i < items.length; i++) {
+      var quest = items[i];
+      var scrolls = calcScrollsNeeded(neededExp, quest.expPerScroll, 1);
+      results.push({ quest: quest, scrollsNeeded: scrolls });
+    }
+    var recommended = null;
+    for (var r = 0; r < results.length; r++) {
+      if (!recommended || results[r].scrollsNeeded < recommended.scrollsNeeded) recommended = results[r];
+    }
+    return { neededExp: neededExp, results: results, recommended: recommended };
+  }
+
   GoombaBot.provider.getScrollSkills = getSkills;
   GoombaBot.provider.isKnownScrollSkill = isKnownSkill;
   GoombaBot.provider.getScrollItemsBySkill = getItemsBySkill;
   GoombaBot.provider.searchScrollItems = searchItems;
   GoombaBot.provider.findScrollsByMaterialKeyword = findScrollsByMaterialKeyword;
   GoombaBot.provider.calcScrollForCount = calcForCount;
+  GoombaBot.provider.calcSkillLevelUp = calcSkillLevelUp;
   GoombaBot.provider.SCROLL_PRODUCTS_PER_SCROLL = PRODUCTS_PER_SCROLL;
+  GoombaBot.provider.SCROLL_MIN_LEVEL = MIN_LEVEL;
+  GoombaBot.provider.SCROLL_MAX_LEVEL = MAX_LEVEL;
 })();
 
 (function () {
@@ -2795,17 +4115,49 @@ GoombaBot.provider = GoombaBot.provider || {};
     chat.reply(F.box("\uD83D\uDD0D \uC7AC\uB8CC \uAC80\uC0C9", lines));
   }
 
+  // ---- 화면 7: 경험치 계산 ----
+  function replyExpCalc(chat, skill, currentLevel, targetLevel) {
+    var calc = P.calcSkillLevelUp(skill, currentLevel, targetLevel);
+    if (calc.error === "range") {
+      chat.reply(F.emoji.warn + " \uB808\uBCA8 \uB370\uC774\uD130\uB294 " + P.SCROLL_MIN_LEVEL + "~" + P.SCROLL_MAX_LEVEL + "\uAE4C\uC9C0\uB9CC \uC788\uC2B5\uB2C8\uB2E4.");
+      return;
+    }
+    if (calc.error === "notHigher") {
+      chat.reply(F.emoji.warn + " \uBAA9\uD45C \uB808\uBCA8\uC774 \uD604\uC7AC\uBCF4\uB2E4 \uB192\uC544\uC57C \uD569\uB2C8\uB2E4.");
+      return;
+    }
+
+    var lines = [
+      "Lv." + currentLevel + " \u2192 Lv." + targetLevel,
+      "\uD544\uC694 \uACBD\uD5D8\uCE58",
+      GoombaBot.format.number(calc.neededExp) + " EXP",
+      ""
+    ];
+    for (var i = 0; i < calc.results.length; i++) {
+      var r = calc.results[i];
+      if (i > 0) lines.push("");
+      lines.push(skillIcon(r.quest.skill) + " " + r.quest.item);
+      lines.push("1\uD68C EXP: " + r.quest.expPerScroll);
+      lines.push("\uD544\uC694 \uC2A4\uD06C\uB864: " + calc.results[i].scrollsNeeded + "\uAC1C");
+    }
+    lines.push("");
+    lines.push("\uD83D\uDCA1 \uCD94\uCC9C");
+    lines.push(calc.recommended.quest.item + "\uAC00 \uB354 \uC801\uC740 \uC2A4\uD06C\uB864\uB85C \uB3C4\uB2EC \uAC00\uB2A5\uD569\uB2C8\uB2E4");
+    chat.reply(F.box("\u2B50 " + skill + " \uACBD\uD5D8\uCE58 \uACC4\uC0B0", lines));
+  }
+
   // ---- !스크롤 ----
   GoombaBot.registerCommand("스크롤", {
-    category: "정보", summary: "생활 스크롤 정보 조회(구매처/재료/수량 계산)", usage: ["!스크롤", "!스크롤 대장", "!스크롤 대장 크레센트 10", "!스크롤 재료 가죽"],
+    category: "정보", summary: "생활 스크롤 정보 조회(구매처/재료/수량/경험치 계산)", usage: ["!스크롤", "!스크롤 대장", "!스크롤 대장 크레센트 10", "!스크롤 재료 가죽", "!스크롤 경험치 24,26 목공"],
     detail: {
-      title: "\uD83D\uDCDC \uC0DD\uD65C \uC2A4\uD06C\uB864", examples: ["!스크롤 대장", "!스크롤 대장 크레센트 10", "!스크롤 재료 가죽"],
+      title: "\uD83D\uDCDC \uC0DD\uD65C \uC2A4\uD06C\uB864", examples: ["!스크롤 대장", "!스크롤 대장 크레센트 10", "!스크롤 재료 가죽", "!스크롤 경험치 24,26 목공"],
       features: [
         "!스크롤만 치면 스킬 목록이 나옵니다(대장/목공/매직/중갑/경갑/천옷)",
         "!스크롤 대장처럼 스킬명을 넣으면 그 스킬의 스크롤 아이템 목록이 나옵니다",
         "!스크롤 대장 크레센트처럼 아이템명(부분검색 가능)을 더하면 상세 정보가 나옵니다. 스킬명은 !스크롤 크레센트처럼 생략해도 됩니다",
         "!스크롤 대장 크레센트 10처럼 수량을 더하면 그 수량 기준 제작물/경험치/재료를 계산합니다",
-        "!스크롤 재료 가죽처럼 재료명(부분검색 가능)을 검색하면 그 재료를 쓰는 스크롤을 전부 보여줍니다"
+        "!스크롤 재료 가죽처럼 재료명(부분검색 가능)을 검색하면 그 재료를 쓰는 스크롤을 전부 보여줍니다",
+        "!스크롤 경험치 24,26 목공(또는 !스크롤 경험치 목공 24 26)으로 현재→목표 레벨까지 필요한 경험치와 아이템별 필요 스크롤 수를 계산합니다"
       ]
     },
     execute: function (chat) {
@@ -2819,6 +4171,33 @@ GoombaBot.provider = GoombaBot.provider || {};
         var materialKeyword = args.slice(1).join(" ").trim();
         if (!materialKeyword) { chat.reply(F.usageBlock(["!스크롤 재료 가죽"])); return; }
         replyMaterialSearch(chat, P.findScrollsByMaterialKeyword(materialKeyword));
+        return;
+      }
+
+      // "!스크롤 경험치 [현재],[목표] [스킬]" 또는 "!스크롤 경험치 [스킬] [현재] [목표]" -
+      // 콤마는 공백으로 바꿔서 통일한 다음, 숫자 2개와 스킬명 1개를 순서 무관하게 찾는다.
+      if (String(args[0]) === "\uACBD\uD5D8\uCE58") {
+        var expRaw = args.slice(1).join(" ").replace(/,/g, " ");
+        var expTokens = expRaw.split(/\s+/).filter(function (t) { return t.length > 0; });
+
+        var expNumbers = [];
+        var expSkill = null;
+        for (var et = 0; et < expTokens.length; et++) {
+          var etok = expTokens[et];
+          if (/^\d+$/.test(etok)) { expNumbers.push(parseInt(etok, 10)); }
+          else if (P.isKnownScrollSkill(etok)) { expSkill = etok; }
+        }
+
+        if (!expSkill) {
+          chat.reply(F.emoji.warn + " \uC2A4\uD0AC\uBA85\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+          replyMenu(chat);
+          return;
+        }
+        if (expNumbers.length !== 2) {
+          chat.reply(F.usageBlock(["!스크롤 경험치 24,26 목공", "!스크롤 경험치 목공 24 26"]));
+          return;
+        }
+        replyExpCalc(chat, expSkill, expNumbers[0], expNumbers[1]);
         return;
       }
 
@@ -2882,7 +4261,9 @@ GoombaBot.provider = GoombaBot.provider || {};
 
 module.exports = { GoombaBot: GoombaBot };
 
-},{"../core/config.js":14,"../core/format.js":15,"../core/router.js":16,"../data/scroll-quests.json":23}],11:[function(require,module,exports){
+
+
+},{"../core/config.js":17,"../core/format.js":18,"../core/router.js":19,"../data/scroll-level-exp.json":38,"../data/scroll-quests.json":39}],14:[function(require,module,exports){
 
 /**
  * commands/search.js
@@ -2896,6 +4277,14 @@ var GoombaBotConfig = require("../core/config.js").GoombaBotConfig;
 require("../core/api.js");
 require("../core/format.js");
 require("../core/router.js");
+// ⚠️ API(effects_html)가 실제 게임 데이터보다 불완전한 인챈트를 사용자가 실기기로
+// 직접 확인해줬을 때만 채워넣는 수동 보정 파일(추측 데이터 절대 없음, data/enchant-overrides.json
+// 참고). !인챈트 상세화면에서 API 값 대신 이걸 우선 사용한다.
+var ENCHANT_OVERRIDES = require("../data/enchant-overrides.json");
+
+// 시즌3 룬 분류표(위키DB 2026-12-25 + 에린넷 2026-12-30) - API의 season 필드는 시즌3도 2로 오므로
+// 고대/원형/신규와 등급(전설/신화)은 이 표를 우선 신뢰한다. (빌드 시 자동 주입)
+var RUNE_CLASS = {"asOf":"2026-12-30","source":"wikiDB runes list 2026-12-25 + erinn 2026-12-30","map":{"대지를뒤덮는날개":{"n":"대지를 뒤덮는 날개","g":"신화","t":["고대"],"p":"무기","j":"공용"},"만갈래물길":{"n":"만 갈래 물길","g":"신화","t":[],"p":"무기","j":"공용"},"메아리치는진노":{"n":"메아리치는 진노","g":"신화","t":[],"p":"무기","j":"공용"},"무한":{"n":"무한","g":"신화","t":[],"p":"무기","j":"공용"},"불꽃으로새긴문장":{"n":"불꽃으로 새긴 문장","g":"신화","t":["원형"],"p":"무기","j":"공용"},"저물지않는낮":{"n":"저물지 않는 낮","g":"신화","t":["고대"],"p":"무기","j":"공용"},"죽음":{"n":"죽음","g":"신화","t":["원형"],"p":"무기","j":"공용"},"흰까마귀":{"n":"흰 까마귀","g":"신화","t":[],"p":"무기","j":"공용"},"가라앉은왕국":{"n":"가라앉은 왕국","g":"신화","t":["원형"],"p":"방어구","j":"공용"},"검게물든후광":{"n":"검게 물든 후광","g":"신화","t":[],"p":"방어구","j":"공용"},"그림자로엮은회랑":{"n":"그림자로 엮은 회랑","g":"신화","t":[],"p":"방어구","j":"공용"},"닫힌운명":{"n":"닫힌 운명","g":"신화","t":[],"p":"방어구","j":"공용"},"맹약의잔":{"n":"맹약의 잔","g":"신화","t":["고대"],"p":"방어구","j":"공용"},"무형":{"n":"무형","g":"신화","t":["원형"],"p":"방어구","j":"공용"},"바스러지는빛":{"n":"바스러지는 빛","g":"신화","t":[],"p":"방어구","j":"공용"},"사라진봄":{"n":"사라진 봄","g":"신화","t":["고대"],"p":"방어구","j":"공용"},"사슬로묶은법전":{"n":"사슬로 묶은 법전","g":"신화","t":["원형"],"p":"방어구","j":"공용"},"세상을삼키는악의":{"n":"세상을 삼키는 악의","g":"신화","t":[],"p":"방어구","j":"공용"},"쏟아지는별":{"n":"쏟아지는 별","g":"신화","t":[],"p":"방어구","j":"공용"},"어둠이내린바다":{"n":"어둠이 내린 바다","g":"신화","t":["고대"],"p":"방어구","j":"공용"},"여신":{"n":"여신","g":"신화","t":["원형"],"p":"방어구","j":"공용"},"영원":{"n":"영원","g":"신화","t":[],"p":"방어구","j":"공용"},"용사냥꾼":{"n":"용 사냥꾼","g":"신화","t":["원형"],"p":"방어구","j":"공용"},"유폐된어둠":{"n":"유폐된 어둠","g":"신화","t":["원형"],"p":"방어구","j":"공용"},"이름없는혼돈":{"n":"이름 없는 혼돈","g":"신화","t":[],"p":"방어구","j":"공용"},"태고":{"n":"태고","g":"신화","t":["고대"],"p":"방어구","j":"공용"},"가시덩굴":{"n":"가시 덩굴","g":"전설","t":[],"p":"무기","j":"공용"},"거대한분노":{"n":"거대한 분노","g":"전설","t":["원형"],"p":"무기","j":"공용"},"검무+":{"n":"검무+","g":"전설","t":[],"p":"무기","j":"공용"},"격노+":{"n":"격노+","g":"전설","t":[],"p":"무기","j":"공용"},"격전+":{"n":"격전+","g":"전설","t":[],"p":"무기","j":"공용"},"결정":{"n":"결정","g":"전설","t":[],"p":"무기","j":"공용"},"결투+":{"n":"결투+","g":"전설","t":[],"p":"무기","j":"공용"},"경이+":{"n":"경이+","g":"전설","t":[],"p":"무기","j":"공용"},"계시+":{"n":"계시+","g":"전설","t":["원형"],"p":"무기","j":"공용"},"고뇌":{"n":"고뇌","g":"전설","t":[],"p":"무기","j":"공용"},"고독한늑대":{"n":"고독한 늑대","g":"전설","t":["고대"],"p":"무기","j":"공용"},"공포":{"n":"공포","g":"전설","t":[],"p":"무기","j":"공용"},"광채+":{"n":"광채+","g":"전설","t":["원형"],"p":"무기","j":"공용"},"그림자거미":{"n":"그림자 거미","g":"전설","t":["고대"],"p":"무기","j":"공용"},"금빛문장":{"n":"금빛 문장","g":"전설","t":[],"p":"무기","j":"공용"},"급속성장":{"n":"급속 성장","g":"전설","t":["고대"],"p":"무기","j":"공용"},"끝없는순환":{"n":"끝없는 순환","g":"전설","t":[],"p":"무기","j":"공용"},"냉혹한겨울":{"n":"냉혹한 겨울","g":"전설","t":[],"p":"무기","j":"공용"},"뇌명":{"n":"뇌명","g":"전설","t":[],"p":"무기","j":"공용"},"눈먼분노":{"n":"눈 먼 분노","g":"전설","t":[],"p":"무기","j":"공용"},"눈부신잔영":{"n":"눈부신 잔영","g":"전설","t":["원형"],"p":"무기","j":"공용"},"대군주+":{"n":"대군주+","g":"전설","t":["원형"],"p":"무기","j":"공용"},"독사+":{"n":"독사+","g":"전설","t":[],"p":"무기","j":"공용"},"돌비늘독사":{"n":"돌비늘 독사","g":"전설","t":["고대"],"p":"무기","j":"공용"},"두갈래뿔":{"n":"두 갈래 뿔","g":"전설","t":["원형"],"p":"무기","j":"공용"},"뒤틀린칼날":{"n":"뒤틀린 칼날","g":"전설","t":[],"p":"무기","j":"공용"},"마법탐구가":{"n":"마법 탐구가","g":"전설","t":[],"p":"무기","j":"공용"},"마지막자비":{"n":"마지막 자비","g":"전설","t":[],"p":"무기","j":"공용"},"망각+":{"n":"망각+","g":"전설","t":[],"p":"무기","j":"공용"},"망령군마":{"n":"망령 군마","g":"전설","t":["고대"],"p":"무기","j":"공용"},"명암":{"n":"명암","g":"전설","t":[],"p":"무기","j":"공용"},"몰아치는바람":{"n":"몰아치는 바람","g":"전설","t":[],"p":"무기","j":"공용"},"무거운일격":{"n":"무거운 일격","g":"전설","t":["고대"],"p":"무기","j":"공용"},"무명기사":{"n":"무명 기사","g":"전설","t":["고대"],"p":"무기","j":"공용"},"무수한궤적":{"n":"무수한 궤적","g":"전설","t":[],"p":"무기","j":"공용"},"무수한담금질":{"n":"무수한 담금질","g":"전설","t":[],"p":"무기","j":"공용"},"물결치는날":{"n":"물결치는 날","g":"전설","t":[],"p":"무기","j":"공용"},"바위칼날":{"n":"바위 칼날","g":"전설","t":["원형"],"p":"무기","j":"공용"},"밤+":{"n":"밤+","g":"전설","t":[],"p":"무기","j":"공용"},"부식":{"n":"부식","g":"전설","t":["고대"],"p":"무기","j":"공용"},"부패+":{"n":"부패+","g":"전설","t":["원형"],"p":"무기","j":"공용"},"불길":{"n":"불길","g":"전설","t":[],"p":"무기","j":"공용"},"비틀린송곳니":{"n":"비틀린 송곳니","g":"전설","t":["고대"],"p":"무기","j":"공용"},"살아있는번갯불":{"n":"살아있는 번갯불","g":"전설","t":[],"p":"무기","j":"공용"},"서리바람+":{"n":"서리바람+","g":"전설","t":[],"p":"무기","j":"공용"},"암운+":{"n":"암운+","g":"전설","t":["원형"],"p":"무기","j":"공용"},"야수+":{"n":"야수+","g":"전설","t":[],"p":"무기","j":"공용"},"억눌린충동":{"n":"억눌린 충동","g":"전설","t":["원형"],"p":"무기","j":"공용"},"역병+":{"n":"역병+","g":"전설","t":[],"p":"무기","j":"공용"},"영웅":{"n":"영웅","g":"전설","t":[],"p":"무기","j":"공용"},"영혼수확자":{"n":"영혼 수확자","g":"전설","t":[],"p":"무기","j":"공용"},"옛검투사":{"n":"옛 검투사","g":"전설","t":[],"p":"무기","j":"공용"},"옛마법사":{"n":"옛 마법사","g":"전설","t":[],"p":"무기","j":"공용"},"오랜광기":{"n":"오랜 광기","g":"전설","t":["원형"],"p":"무기","j":"공용"},"유령용":{"n":"유령 용","g":"전설","t":["고대"],"p":"무기","j":"공용"},"은둔자+":{"n":"은둔자+","g":"전설","t":[],"p":"무기","j":"공용"},"잊힌시대":{"n":"잊힌 시대","g":"전설","t":[],"p":"무기","j":"공용"},"조화":{"n":"조화","g":"전설","t":[],"p":"무기","j":"공용"},"종언+":{"n":"종언+","g":"전설","t":[],"p":"무기","j":"공용"},"질풍+":{"n":"질풍+","g":"전설","t":[],"p":"무기","j":"공용"},"집행자":{"n":"집행자","g":"전설","t":[],"p":"무기","j":"공용"},"차오르는안개":{"n":"차오르는 안개","g":"전설","t":[],"p":"무기","j":"공용"},"창백한기수":{"n":"창백한 기수","g":"전설","t":["원형"],"p":"무기","j":"공용"},"천자루검":{"n":"천 자루 검","g":"전설","t":[],"p":"무기","j":"공용"},"천체정렬":{"n":"천체 정렬","g":"전설","t":[],"p":"무기","j":"공용"},"추적자":{"n":"추적자","g":"전설","t":["원형"],"p":"무기","j":"공용"},"타오르는불씨":{"n":"타오르는 불씨","g":"전설","t":[],"p":"무기","j":"공용"},"타오르는영광":{"n":"타오르는 영광","g":"전설","t":["원형"],"p":"무기","j":"공용"},"투사+":{"n":"투사+","g":"전설","t":[],"p":"무기","j":"공용"},"파괴자+":{"n":"파괴자+","g":"전설","t":[],"p":"무기","j":"공용"},"파열":{"n":"파열","g":"전설","t":[],"p":"무기","j":"공용"},"폭군":{"n":"폭군","g":"전설","t":[],"p":"무기","j":"공용"},"핏빛사냥개":{"n":"핏빛 사냥개","g":"전설","t":["고대"],"p":"무기","j":"공용"},"햇살+":{"n":"햇살+","g":"전설","t":["원형"],"p":"무기","j":"공용"},"환영까마귀":{"n":"환영 까마귀","g":"전설","t":["고대"],"p":"무기","j":"공용"},"간교함":{"n":"간교함","g":"전설","t":["고대"],"p":"엠블럼","j":"공용"},"갈라진땅":{"n":"갈라진 땅","g":"전설","t":[],"p":"엠블럼","j":"공용"},"강렬함+":{"n":"강렬함+","g":"전설","t":[],"p":"엠블럼","j":"공용"},"결의에찬":{"n":"결의에 찬","g":"전설","t":["고대"],"p":"엠블럼","j":"공용"},"고결함":{"n":"고결함","g":"전설","t":["원형"],"p":"엠블럼","j":"공용"},"과격함":{"n":"과격함","g":"전설","t":["고대"],"p":"엠블럼","j":"공용"},"광폭함+":{"n":"광폭함+","g":"전설","t":[],"p":"엠블럼","j":"공용"},"굳건함+":{"n":"굳건함+","g":"전설","t":[],"p":"엠블럼","j":"공용"},"날쌤+":{"n":"날쌤+","g":"전설","t":[],"p":"엠블럼","j":"공용"},"냉혹함":{"n":"냉혹함","g":"전설","t":[],"p":"엠블럼","j":"공용"},"녹아내린대지":{"n":"녹아내린 대지","g":"전설","t":[],"p":"엠블럼","j":"공용"},"다섯번째계절":{"n":"다섯 번째 계절","g":"전설","t":["고대"],"p":"엠블럼","j":"공용"},"대마법사":{"n":"대마법사","g":"전설","t":[],"p":"엠블럼","j":"공용"},"무자비한포식자":{"n":"무자비한 포식자","g":"전설","t":[],"p":"엠블럼","j":"공용"},"백금천칭":{"n":"백금 천칭","g":"전설","t":["원형"],"p":"엠블럼","j":"공용"},"변덕스러움":{"n":"변덕스러움","g":"전설","t":["고대"],"p":"엠블럼","j":"공용"},"부서진하늘":{"n":"부서진 하늘","g":"전설","t":[],"p":"엠블럼","j":"공용"},"빛바랜별":{"n":"빛바랜 별","g":"전설","t":["원형"],"p":"엠블럼","j":"공용"},"산맥군주":{"n":"산맥 군주","g":"전설","t":[],"p":"엠블럼","j":"공용"},"순수한어둠":{"n":"순수한 어둠","g":"전설","t":["고대"],"p":"엠블럼","j":"공용"},"순수한힘":{"n":"순수한 힘","g":"전설","t":[],"p":"엠블럼","j":"공용"},"아득한빛":{"n":"아득한 빛","g":"전설","t":[],"p":"엠블럼","j":"공용"},"여신의가호":{"n":"여신의 가호","g":"전설","t":[],"p":"엠블럼","j":"공용"},"여신의권능":{"n":"여신의 권능","g":"전설","t":[],"p":"엠블럼","j":"공용"},"영원한밤":{"n":"영원한 밤","g":"전설","t":["원형"],"p":"엠블럼","j":"공용"},"위대함":{"n":"위대함","g":"전설","t":["원형"],"p":"엠블럼","j":"공용"},"인도하는빛":{"n":"인도하는 빛","g":"전설","t":[],"p":"엠블럼","j":"공용"},"지혜로움":{"n":"지혜로움","g":"전설","t":[],"p":"엠블럼","j":"공용"},"찬란함":{"n":"찬란함","g":"전설","t":["고대"],"p":"엠블럼","j":"공용"},"초월":{"n":"초월","g":"전설","t":["원형"],"p":"엠블럼","j":"공용"},"축복받은":{"n":"축복받은","g":"전설","t":["고대"],"p":"엠블럼","j":"공용"},"침묵":{"n":"침묵","g":"전설","t":["원형"],"p":"엠블럼","j":"공용"},"태초":{"n":"태초","g":"전설","t":["원형"],"p":"엠블럼","j":"공용"},"해방":{"n":"해방","g":"전설","t":["원형"],"p":"엠블럼","j":"공용"},"현란함":{"n":"현란함","g":"전설","t":[],"p":"엠블럼","j":"공용"},"흉포함":{"n":"흉포함","g":"전설","t":["고대"],"p":"엠블럼","j":"공용"},"흩날리는검":{"n":"흩날리는 검","g":"전설","t":[],"p":"엠블럼","j":"공용"},"가시돋친수의":{"n":"가시 돋친 수의","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"갈퀴발톱+":{"n":"갈퀴발톱+","g":"전설","t":[],"p":"방어구","j":"공용"},"강철갑각":{"n":"강철 갑각","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"거두는손길":{"n":"거두는 손길","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"거센소나기":{"n":"거센 소나기","g":"전설","t":[],"p":"방어구","j":"공용"},"거인의팔":{"n":"거인의 팔","g":"전설","t":[],"p":"방어구","j":"공용"},"검은불길":{"n":"검은 불길","g":"전설","t":[],"p":"방어구","j":"공용"},"검은서약":{"n":"검은 서약","g":"전설","t":[],"p":"방어구","j":"공용"},"검호":{"n":"검호","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"격통+":{"n":"격통+","g":"전설","t":[],"p":"방어구","j":"공용"},"계승자":{"n":"계승자","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"고대수호자":{"n":"고대 수호자","g":"전설","t":[],"p":"방어구","j":"공용"},"고요한바람":{"n":"고요한 바람","g":"전설","t":[],"p":"방어구","j":"궁수"},"공명하는수정":{"n":"공명하는 수정","g":"전설","t":[],"p":"방어구","j":"공용"},"공성전차":{"n":"공성 전차","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"공세+":{"n":"공세+","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"공허":{"n":"공허","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"과충전":{"n":"과충전","g":"전설","t":[],"p":"방어구","j":"공용"},"괴력":{"n":"괴력","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"괴수사냥꾼":{"n":"괴수 사냥꾼","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"교차하는사슬":{"n":"교차하는 사슬","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"굶주린칼날":{"n":"굶주린 칼날","g":"전설","t":[],"p":"방어구","j":"공용"},"그믐달":{"n":"그믐달","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"극야":{"n":"극야","g":"전설","t":[],"p":"방어구","j":"공용"},"근위병+":{"n":"근위병+","g":"전설","t":[],"p":"방어구","j":"공용"},"금간봉인":{"n":"금 간 봉인","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"금지된계약":{"n":"금지된 계약","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"긍지":{"n":"긍지","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"기본기":{"n":"기본기","g":"전설","t":[],"p":"방어구","j":"공용"},"기본기+":{"n":"기본기+","g":"전설","t":[],"p":"방어구","j":"공용"},"기사단장":{"n":"기사단장","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"깃털달린뱀":{"n":"깃털 달린 뱀","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"깨달음":{"n":"깨달음","g":"전설","t":[],"p":"방어구","j":"공용"},"끓는피":{"n":"끓는 피","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"끝없는활력":{"n":"끝없는 활력","g":"전설","t":[],"p":"방어구","j":"공용"},"나무껍질":{"n":"나무 껍질","g":"전설","t":[],"p":"방어구","j":"공용"},"나무사슴":{"n":"나무 사슴","g":"전설","t":[],"p":"방어구","j":"공용"},"난투+":{"n":"난투+","g":"전설","t":[],"p":"방어구","j":"공용"},"날선적의":{"n":"날 선 적의","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"날뛰는불꽃":{"n":"날뛰는 불꽃","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"네갈래창":{"n":"네 갈래 창","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"녹슨방패":{"n":"녹슨 방패","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"눈먼예언자":{"n":"눈 먼 예언자","g":"전설","t":[],"p":"방어구","j":"공용"},"눈부신파멸":{"n":"눈부신 파멸","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"다가오는죽음":{"n":"다가오는 죽음","g":"전설","t":[],"p":"방어구","j":"공용"},"단조된빛":{"n":"단조된 빛","g":"전설","t":[],"p":"방어구","j":"공용"},"독안개":{"n":"독 안개","g":"전설","t":[],"p":"방어구","j":"공용"},"돌심장":{"n":"돌 심장","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"돌격대장+":{"n":"돌격대장+","g":"전설","t":[],"p":"방어구","j":"공용"},"들불":{"n":"들불","g":"전설","t":[],"p":"방어구","j":"공용"},"등대지기":{"n":"등대지기","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"땅울림":{"n":"땅울림","g":"전설","t":[],"p":"방어구","j":"공용"},"마나격류":{"n":"마나 격류","g":"전설","t":[],"p":"방어구","j":"공용"},"마지막겨울":{"n":"마지막 겨울","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"맹세+":{"n":"맹세+","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"메마른땅":{"n":"메마른 땅","g":"전설","t":[],"p":"방어구","j":"공용"},"명사수":{"n":"명사수","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"모래폭풍":{"n":"모래 폭풍","g":"전설","t":[],"p":"방어구","j":"공용"},"무게추":{"n":"무게추","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"무너진경계":{"n":"무너진 경계","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"무덤지기+":{"n":"무덤지기+","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"무도가+":{"n":"무도가+","g":"전설","t":[],"p":"방어구","j":"공용"},"무리군주":{"n":"무리 군주","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"무법자":{"n":"무법자","g":"전설","t":[],"p":"방어구","j":"공용"},"무한한탐욕":{"n":"무한한 탐욕","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"바다뱀":{"n":"바다뱀","g":"전설","t":[],"p":"방어구","j":"공용"},"바다뱀+":{"n":"바다뱀+","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"바람화살":{"n":"바람 화살","g":"전설","t":[],"p":"방어구","j":"공용"},"바위감시자":{"n":"바위 감시자","g":"전설","t":[],"p":"방어구","j":"공용"},"바위거인":{"n":"바위 거인","g":"전설","t":[],"p":"방어구","j":"공용"},"반작용":{"n":"반작용","g":"전설","t":[],"p":"방어구","j":"공용"},"방랑기사":{"n":"방랑 기사","g":"전설","t":[],"p":"방어구","j":"공용"},"방호+":{"n":"방호+","g":"전설","t":[],"p":"방어구","j":"공용"},"번개숨결":{"n":"번개 숨결","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"번개채찍":{"n":"번개 채찍","g":"전설","t":[],"p":"방어구","j":"공용"},"별바라기":{"n":"별바라기","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"복수":{"n":"복수","g":"전설","t":[],"p":"방어구","j":"공용"},"복수+":{"n":"복수+","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"볼록거울":{"n":"볼록 거울","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"봉인술사":{"n":"봉인술사","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"부서진왕관":{"n":"부서진 왕관","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"분쇄+":{"n":"분쇄+","g":"전설","t":[],"p":"방어구","j":"공용"},"불사":{"n":"불사","g":"전설","t":[],"p":"방어구","j":"공용"},"불안정한힘":{"n":"불안정한 힘","g":"전설","t":[],"p":"방어구","j":"공용"},"불완전한끝":{"n":"불완전한 끝","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"불을머금은망치":{"n":"불을 머금은 망치","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"붉은맹약":{"n":"붉은 맹약","g":"전설","t":[],"p":"방어구","j":"공용"},"붕괴하는별":{"n":"붕괴하는 별","g":"전설","t":[],"p":"방어구","j":"공용"},"비늘덮인현자":{"n":"비늘 덮인 현자","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"비열한일격":{"n":"비열한 일격","g":"전설","t":[],"p":"방어구","j":"공용"},"비정한승부사":{"n":"비정한 승부사","g":"전설","t":[],"p":"방어구","j":"도적"},"빗발치는화염":{"n":"빗발치는 화염","g":"전설","t":[],"p":"방어구","j":"공용"},"빛살+":{"n":"빛살+","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"뼈인장":{"n":"뼈 인장","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"사냥꾼":{"n":"사냥꾼","g":"전설","t":[],"p":"방어구","j":"공용"},"사멸":{"n":"사멸","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"산들바람":{"n":"산들바람","g":"전설","t":[],"p":"방어구","j":"공용"},"산울림":{"n":"산울림","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"새벽별":{"n":"새벽별","g":"전설","t":[],"p":"방어구","j":"공용"},"생명+":{"n":"생명+","g":"전설","t":[],"p":"방어구","j":"공용"},"생존본능":{"n":"생존 본능","g":"전설","t":[],"p":"방어구","j":"공용"},"서광":{"n":"서광","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"선봉장":{"n":"선봉장","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"설산":{"n":"설산","g":"전설","t":[],"p":"방어구","j":"공용"},"섬세한손놀림":{"n":"섬세한 손놀림","g":"전설","t":[],"p":"방어구","j":"공용"},"섭정":{"n":"섭정","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"성역+":{"n":"성역+","g":"전설","t":[],"p":"방어구","j":"공용"},"성운":{"n":"성운","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"성채+":{"n":"성채+","g":"전설","t":[],"p":"방어구","j":"공용"},"소환사":{"n":"소환사","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"쇄도+":{"n":"쇄도+","g":"전설","t":[],"p":"방어구","j":"공용"},"쇄빙":{"n":"쇄빙","g":"전설","t":[],"p":"방어구","j":"공용"},"쇠약+":{"n":"쇠약+","g":"전설","t":[],"p":"방어구","j":"공용"},"수정꽃잎":{"n":"수정 꽃잎","g":"전설","t":[],"p":"방어구","j":"공용"},"수호자":{"n":"수호자","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"순은거울":{"n":"순은 거울","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"숲길잡이":{"n":"숲 길잡이","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"스며드는그림자":{"n":"스며드는 그림자","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"스치는가을":{"n":"스치는 가을","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"승전":{"n":"승전","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"신성":{"n":"신성","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"신성한수양":{"n":"신성한 수양","g":"전설","t":[],"p":"방어구","j":"힐러"},"신성한칙령":{"n":"신성한 칙령","g":"전설","t":[],"p":"방어구","j":"공용"},"신전기사":{"n":"신전 기사","g":"전설","t":[],"p":"방어구","j":"공용"},"싸움꾼":{"n":"싸움꾼","g":"전설","t":[],"p":"방어구","j":"공용"},"싹쓸바람":{"n":"싹쓸바람","g":"전설","t":[],"p":"방어구","j":"공용"},"쌍둥이별":{"n":"쌍둥이 별","g":"전설","t":[],"p":"방어구","j":"공용"},"쏟아진불길":{"n":"쏟아진 불길","g":"전설","t":[],"p":"방어구","j":"공용"},"쐐기":{"n":"쐐기","g":"전설","t":[],"p":"방어구","j":"공용"},"아귀":{"n":"아귀","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"악몽":{"n":"악몽","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"악의":{"n":"악의","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"안정+":{"n":"안정+","g":"전설","t":[],"p":"방어구","j":"공용"},"압도적인힘":{"n":"압도적인 힘","g":"전설","t":[],"p":"방어구","j":"공용"},"약탈자":{"n":"약탈자","g":"전설","t":[],"p":"방어구","j":"공용"},"어두운징조":{"n":"어두운 징조","g":"전설","t":[],"p":"방어구","j":"공용"},"얼어붙은불꽃":{"n":"얼어붙은 불꽃","g":"전설","t":[],"p":"방어구","j":"공용"},"얼어붙음+":{"n":"얼어붙음+","g":"전설","t":[],"p":"방어구","j":"공용"},"얼음발톱":{"n":"얼음 발톱","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"엄습하는그림자":{"n":"엄습하는 그림자","g":"전설","t":[],"p":"방어구","j":"공용"},"에메랄드숲":{"n":"에메랄드 숲","g":"전설","t":[],"p":"방어구","j":"공용"},"여름":{"n":"여름","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"여명+":{"n":"여명+","g":"전설","t":[],"p":"방어구","j":"공용"},"역린":{"n":"역린","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"연승":{"n":"연승","g":"전설","t":[],"p":"방어구","j":"공용"},"열의":{"n":"열의","g":"전설","t":[],"p":"방어구","j":"공용"},"열의+":{"n":"열의+","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"영구동토":{"n":"영구 동토","g":"전설","t":[],"p":"방어구","j":"공용"},"영혼약탈자":{"n":"영혼 약탈자","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"오목거울":{"n":"오목 거울","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"요정무리":{"n":"요정 무리","g":"전설","t":[],"p":"방어구","j":"공용"},"용병왕":{"n":"용병 왕","g":"전설","t":[],"p":"방어구","j":"공용"},"용암비늘":{"n":"용암 비늘","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"울려퍼지는천둥":{"n":"울려퍼지는 천둥","g":"전설","t":[],"p":"방어구","j":"공용"},"원소조화":{"n":"원소 조화","g":"전설","t":[],"p":"방어구","j":"공용"},"원소술사":{"n":"원소술사","g":"전설","t":[],"p":"방어구","j":"공용"},"위엄":{"n":"위엄","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"유성":{"n":"유성","g":"전설","t":[],"p":"방어구","j":"공용"},"은빛찬가":{"n":"은빛 찬가","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"은빛첨탑":{"n":"은빛 첨탑","g":"전설","t":[],"p":"방어구","j":"공용"},"응징+":{"n":"응징+","g":"전설","t":[],"p":"방어구","j":"공용"},"응축된마력":{"n":"응축된 마력","g":"전설","t":[],"p":"방어구","j":"마법사"},"이면":{"n":"이면","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"이중맹약":{"n":"이중 맹약","g":"전설","t":[],"p":"방어구","j":"공용"},"일렁이는불꽃":{"n":"일렁이는 불꽃","g":"전설","t":[],"p":"방어구","j":"공용"},"잊힌맹약":{"n":"잊힌 맹약","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"잊힌성소":{"n":"잊힌 성소","g":"전설","t":[],"p":"방어구","j":"공용"},"잠든땅":{"n":"잠든 땅","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"잠들지않는불":{"n":"잠들지 않는 불","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"잿빛장막":{"n":"잿빛 장막","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"저격+":{"n":"저격+","g":"전설","t":[],"p":"방어구","j":"공용"},"저무는달":{"n":"저무는 달","g":"전설","t":[],"p":"방어구","j":"공용"},"전령":{"n":"전령","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"전율하는악상":{"n":"전율하는 악상","g":"전설","t":[],"p":"방어구","j":"음유시인"},"절개+":{"n":"절개+","g":"전설","t":[],"p":"방어구","j":"공용"},"정복자":{"n":"정복자","g":"전설","t":[],"p":"방어구","j":"공용"},"정복자+":{"n":"정복자+","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"제물+":{"n":"제물+","g":"전설","t":[],"p":"방어구","j":"공용"},"죄어오는한기":{"n":"죄어오는 한기","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"주문매듭":{"n":"주문 매듭","g":"전설","t":[],"p":"방어구","j":"공용"},"준비된자":{"n":"준비된 자","g":"전설","t":[],"p":"방어구","j":"공용"},"지휘관":{"n":"지휘관","g":"전설","t":[],"p":"방어구","j":"공용"},"집념+":{"n":"집념+","g":"전설","t":[],"p":"방어구","j":"공용"},"집정관":{"n":"집정관","g":"전설","t":[],"p":"방어구","j":"공용"},"창백한섬광":{"n":"창백한 섬광","g":"전설","t":[],"p":"방어구","j":"공용"},"천공의화로":{"n":"천공의 화로","g":"전설","t":[],"p":"방어구","j":"공용"},"첫번째서약":{"n":"첫 번째 서약","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"초기+":{"n":"초기+","g":"전설","t":[],"p":"방어구","j":"공용"},"초신성":{"n":"초신성","g":"전설","t":[],"p":"방어구","j":"공용"},"초자연+":{"n":"초자연+","g":"전설","t":[],"p":"방어구","j":"공용"},"침묵하는산":{"n":"침묵하는 산","g":"전설","t":[],"p":"방어구","j":"공용"},"침식+":{"n":"침식+","g":"전설","t":[],"p":"방어구","j":"공용"},"칼날보루":{"n":"칼날 보루","g":"전설","t":[],"p":"방어구","j":"전사"},"칼바람":{"n":"칼바람","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"타오르는심장":{"n":"타오르는 심장","g":"전설","t":[],"p":"방어구","j":"공용"},"태양":{"n":"태양","g":"전설","t":[],"p":"방어구","j":"공용"},"파멸+":{"n":"파멸+","g":"전설","t":[],"p":"방어구","j":"공용"},"파멸의낙인":{"n":"파멸의 낙인","g":"전설","t":[],"p":"방어구","j":"공용"},"평원방랑자":{"n":"평원 방랑자","g":"전설","t":[],"p":"방어구","j":"공용"},"폭식":{"n":"폭식","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"폭염":{"n":"폭염","g":"전설","t":[],"p":"방어구","j":"공용"},"폭염+":{"n":"폭염+","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"폭풍구름":{"n":"폭풍 구름","g":"전설","t":[],"p":"방어구","j":"공용"},"폭풍+":{"n":"폭풍+","g":"전설","t":[],"p":"방어구","j":"공용"},"푸른거목":{"n":"푸른 거목","g":"전설","t":[],"p":"방어구","j":"공용"},"필사+":{"n":"필사+","g":"전설","t":[],"p":"방어구","j":"공용"},"하얀폭군":{"n":"하얀 폭군","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"해결사+":{"n":"해결사+","g":"전설","t":[],"p":"방어구","j":"공용"},"혜성":{"n":"혜성","g":"전설","t":["고대"],"p":"방어구","j":"공용"},"혼돈":{"n":"혼돈","g":"전설","t":[],"p":"방어구","j":"공용"},"환영+":{"n":"환영+","g":"전설","t":[],"p":"방어구","j":"공용"},"황금들판":{"n":"황금 들판","g":"전설","t":[],"p":"방어구","j":"공용"},"황동날개":{"n":"황동 날개","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"황폐+":{"n":"황폐+","g":"전설","t":[],"p":"방어구","j":"공용"},"황혼":{"n":"황혼","g":"전설","t":[],"p":"방어구","j":"공용"},"횃불":{"n":"횃불","g":"전설","t":[],"p":"방어구","j":"공용"},"흉포한의지":{"n":"흉포한 의지","g":"전설","t":[],"p":"방어구","j":"공용"},"흐릿한형상":{"n":"흐릿한 형상","g":"전설","t":["원형"],"p":"방어구","j":"공용"},"흡혈+":{"n":"흡혈+","g":"전설","t":[],"p":"방어구","j":"공용"},"가벼운몸놀림":{"n":"가벼운 몸놀림","g":"전설","t":["신규"],"p":"장신구","j":"댄서"},"가호":{"n":"가호","g":"전설","t":[],"p":"장신구","j":"힐러"},"가호+":{"n":"가호+","g":"전설","t":["원형"],"p":"장신구","j":"힐러"},"간결함+":{"n":"간결함+","g":"전설","t":["원형"],"p":"장신구","j":"댄서"},"갈채+":{"n":"갈채+","g":"전설","t":["원형"],"p":"장신구","j":"댄서"},"감쌈+":{"n":"감쌈+","g":"전설","t":["원형"],"p":"장신구","j":"힐러"},"감전+":{"n":"감전+","g":"전설","t":["원형"],"p":"장신구","j":"석궁사수"},"강격+":{"n":"강격+","g":"전설","t":["원형"],"p":"장신구","j":"격투가"},"강습":{"n":"강습","g":"전설","t":["신규"],"p":"장신구","j":"듀얼블레이드"},"강화+":{"n":"강화+","g":"전설","t":["원형"],"p":"장신구","j":"듀얼블레이드"},"개화+":{"n":"개화+","g":"전설","t":["원형"],"p":"장신구","j":"힐러"},"검투사":{"n":"검투사","g":"전설","t":[],"p":"장신구","j":"전사"},"검투사+":{"n":"검투사+","g":"전설","t":["원형"],"p":"장신구","j":"전사"},"겨울+":{"n":"겨울+","g":"전설","t":["원형"],"p":"장신구","j":"빙결술사"},"격돌":{"n":"격돌","g":"전설","t":[],"p":"장신구","j":"기사"},"격돌+":{"n":"격돌+","g":"전설","t":["원형"],"p":"장신구","j":"기사"},"격파+":{"n":"격파+","g":"전설","t":["원형"],"p":"장신구","j":"격투가"},"결속+":{"n":"결속+","g":"전설","t":["원형"],"p":"장신구","j":"사제"},"결의+":{"n":"결의+","g":"전설","t":["원형"],"p":"장신구","j":"기사"},"고갈+":{"n":"고갈+","g":"전설","t":["원형"],"p":"장신구","j":"기사"},"고동침+":{"n":"고동침+","g":"전설","t":["원형"],"p":"장신구","j":"힐러"},"고드름+":{"n":"고드름+","g":"전설","t":["원형"],"p":"장신구","j":"빙결술사"},"고압":{"n":"고압","g":"전설","t":["신규"],"p":"장신구","j":"석궁사수"},"공명+":{"n":"공명+","g":"전설","t":["원형"],"p":"장신구","j":"악사"},"관통+":{"n":"관통+","g":"전설","t":["원형"],"p":"장신구","j":"검술사"},"광기+":{"n":"광기+","g":"전설","t":["원형"],"p":"장신구","j":"암흑술사"},"광륜+":{"n":"광륜+","g":"전설","t":["원형"],"p":"장신구","j":"힐러"},"광전사+":{"n":"광전사+","g":"전설","t":["원형"],"p":"장신구","j":"대검전사"},"광휘+":{"n":"광휘+","g":"전설","t":["원형"],"p":"장신구","j":"수도사"},"교차":{"n":"교차","g":"전설","t":[],"p":"장신구","j":"듀얼블레이드"},"교차+":{"n":"교차+","g":"전설","t":["원형"],"p":"장신구","j":"듀얼블레이드"},"교활함+":{"n":"교활함+","g":"전설","t":["원형"],"p":"장신구","j":"도적"},"구속":{"n":"구속","g":"전설","t":[],"p":"장신구","j":"암흑술사"},"구속+":{"n":"구속+","g":"전설","t":["원형"],"p":"장신구","j":"암흑술사"},"균열+":{"n":"균열+","g":"전설","t":["원형"],"p":"장신구","j":"석궁사수"},"극점+":{"n":"극점+","g":"전설","t":["원형"],"p":"장신구","j":"전사"},"급습+":{"n":"급습+","g":"전설","t":["원형"],"p":"장신구","j":"음유시인"},"기만+":{"n":"기만+","g":"전설","t":["원형"],"p":"장신구","j":"음유시인"},"기본+":{"n":"기본+","g":"전설","t":["원형"],"p":"장신구","j":"듀얼블레이드"},"깜빡임+":{"n":"깜빡임+","g":"전설","t":["원형"],"p":"장신구","j":"마법사"},"꿰뚫음":{"n":"꿰뚫음","g":"전설","t":[],"p":"장신구","j":"석궁사수"},"꿰뚫음+":{"n":"꿰뚫음+","g":"전설","t":["원형"],"p":"장신구","j":"석궁사수"},"끈질김+":{"n":"끈질김+","g":"전설","t":["원형"],"p":"장신구","j":"장궁병"},"끝없는공세":{"n":"끝없는 공세","g":"전설","t":["신규"],"p":"장신구","j":"기사"},"나락":{"n":"나락","g":"전설","t":[],"p":"장신구","j":"암흑술사"},"나락+":{"n":"나락+","g":"전설","t":["원형"],"p":"장신구","j":"암흑술사"},"나비+":{"n":"나비+","g":"전설","t":["원형"],"p":"장신구","j":"댄서"},"나선":{"n":"나선","g":"전설","t":[],"p":"장신구","j":"궁수"},"나선+":{"n":"나선+","g":"전설","t":["원형"],"p":"장신구","j":"궁수"},"낙뢰+":{"n":"낙뢰+","g":"전설","t":["원형"],"p":"장신구","j":"마법사"},"낙화+":{"n":"낙화+","g":"전설","t":["원형"],"p":"장신구","j":"검술사"},"날개+":{"n":"날개+","g":"전설","t":["원형"],"p":"장신구","j":"사제"},"날렵함+":{"n":"날렵함+","g":"전설","t":["원형"],"p":"장신구","j":"궁수"},"내상+":{"n":"내상+","g":"전설","t":["원형"],"p":"장신구","j":"장궁병"},"뇌정+":{"n":"뇌정+","g":"전설","t":["원형"],"p":"장신구","j":"수도사"},"다가옴+":{"n":"다가옴+","g":"전설","t":["원형"],"p":"장신구","j":"댄서"},"닻+":{"n":"닻+","g":"전설","t":["원형"],"p":"장신구","j":"궁수"},"대지파괴자":{"n":"대지 파괴자","g":"전설","t":["신규"],"p":"장신구","j":"대검전사"},"덫":{"n":"덫","g":"전설","t":[],"p":"장신구","j":"도적"},"덫+":{"n":"덫+","g":"전설","t":["원형"],"p":"장신구","j":"도적"},"도관+":{"n":"도관+","g":"전설","t":["원형"],"p":"장신구","j":"전격술사"},"도약+":{"n":"도약+","g":"전설","t":["원형"],"p":"장신구","j":"격투가"},"독무+":{"n":"독무+","g":"전설","t":["원형"],"p":"장신구","j":"도적"},"독성+":{"n":"독성+","g":"전설","t":["원형"],"p":"장신구","j":"도적"},"돌개+":{"n":"돌개+","g":"전설","t":["원형"],"p":"장신구","j":"장궁병"},"돌격+":{"n":"돌격+","g":"전설","t":["원형"],"p":"장신구","j":"전사"},"돌진+":{"n":"돌진+","g":"전설","t":["원형"],"p":"장신구","j":"전사"},"돌파":{"n":"돌파","g":"전설","t":[],"p":"장신구","j":"기사"},"돌파+":{"n":"돌파+","g":"전설","t":["원형"],"p":"장신구","j":"기사"},"등불":{"n":"등불","g":"전설","t":[],"p":"장신구","j":"수도사"},"등불+":{"n":"등불+","g":"전설","t":["원형"],"p":"장신구","j":"수도사"},"땅거미+":{"n":"땅거미+","g":"전설","t":["원형"],"p":"장신구","j":"도적"},"매+":{"n":"매+","g":"전설","t":["원형"],"p":"장신구","j":"궁수"},"매혹+":{"n":"매혹+","g":"전설","t":["원형"],"p":"장신구","j":"악사"},"맹공+":{"n":"맹공+","g":"전설","t":["원형"],"p":"장신구","j":"전사"},"맹렬+":{"n":"맹렬+","g":"전설","t":["원형"],"p":"장신구","j":"검술사"},"맹약+":{"n":"맹약+","g":"전설","t":["원형"],"p":"장신구","j":"기사"},"맹위":{"n":"맹위","g":"전설","t":["신규"],"p":"장신구","j":"전사"},"명예":{"n":"명예","g":"전설","t":[],"p":"장신구","j":"기사"},"명예+":{"n":"명예+","g":"전설","t":["원형"],"p":"장신구","j":"기사"},"몰아침+":{"n":"몰아침+","g":"전설","t":["원형"],"p":"장신구","j":"궁수"},"무너짐+":{"n":"무너짐+","g":"전설","t":["원형"],"p":"장신구","j":"장궁병"},"무아+":{"n":"무아+","g":"전설","t":["원형"],"p":"장신구","j":"음유시인"},"무자비":{"n":"무자비","g":"전설","t":[],"p":"장신구","j":"대검전사"},"무자비+":{"n":"무자비+","g":"전설","t":["원형"],"p":"장신구","j":"대검전사"},"무한한힘":{"n":"무한한 힘","g":"전설","t":["신규"],"p":"장신구","j":"전격술사"},"무희+":{"n":"무희+","g":"전설","t":["원형"],"p":"장신구","j":"검술사"},"물결+":{"n":"물결+","g":"전설","t":["원형"],"p":"장신구","j":"힐러"},"박애+":{"n":"박애+","g":"전설","t":["원형"],"p":"장신구","j":"악사"},"반격+":{"n":"반격+","g":"전설","t":["원형"],"p":"장신구","j":"대검전사"},"반전+":{"n":"반전+","g":"전설","t":["원형"],"p":"장신구","j":"석궁사수"},"발걸음+":{"n":"발걸음+","g":"전설","t":["원형"],"p":"장신구","j":"댄서"},"발화+":{"n":"발화+","g":"전설","t":["원형"],"p":"장신구","j":"화염술사"},"방전+":{"n":"방전+","g":"전설","t":["원형"],"p":"장신구","j":"전격술사"},"방해+":{"n":"방해+","g":"전설","t":["원형"],"p":"장신구","j":"석궁사수"},"벼락+":{"n":"벼락+","g":"전설","t":["원형"],"p":"장신구","j":"전격술사"},"변주+":{"n":"변주+","g":"전설","t":["원형"],"p":"장신구","j":"음유시인"},"보름달+":{"n":"보름달+","g":"전설","t":["원형"],"p":"장신구","j":"듀얼블레이드"},"봉쇄+":{"n":"봉쇄+","g":"전설","t":["원형"],"p":"장신구","j":"대검전사"},"북풍+":{"n":"북풍+","g":"전설","t":["원형"],"p":"장신구","j":"빙결술사"},"분노+":{"n":"분노+","g":"전설","t":["원형"],"p":"장신구","j":"대검전사"},"분출+":{"n":"분출+","g":"전설","t":["원형"],"p":"장신구","j":"화염술사"},"불기둥+":{"n":"불기둥+","g":"전설","t":["원형"],"p":"장신구","j":"화염술사"},"불씨+":{"n":"불씨+","g":"전설","t":["원형"],"p":"장신구","j":"화염술사"},"불타는별":{"n":"불타는 별","g":"전설","t":["신규"],"p":"장신구","j":"화염술사"},"붕괴+":{"n":"붕괴+","g":"전설","t":["원형"],"p":"장신구","j":"전사"},"비연+":{"n":"비연+","g":"전설","t":["원형"],"p":"장신구","j":"장궁병"},"빙검+":{"n":"빙검+","g":"전설","t":["원형"],"p":"장신구","j":"빙결술사"},"빙창":{"n":"빙창","g":"전설","t":[],"p":"장신구","j":"마법사"},"빙창+":{"n":"빙창+","g":"전설","t":["원형"],"p":"장신구","j":"마법사"},"빙하+":{"n":"빙하+","g":"전설","t":["원형"],"p":"장신구","j":"빙결술사"},"빛나는손길":{"n":"빛나는 손길","g":"전설","t":["신규"],"p":"장신구","j":"사제"},"빛무리+":{"n":"빛무리+","g":"전설","t":["원형"],"p":"장신구","j":"힐러"},"빛줄기+":{"n":"빛줄기+","g":"전설","t":["원형"],"p":"장신구","j":"사제"},"산뜻함+":{"n":"산뜻함+","g":"전설","t":["원형"],"p":"장신구","j":"댄서"},"산사태+":{"n":"산사태+","g":"전설","t":["원형"],"p":"장신구","j":"마법사"},"산탄+":{"n":"산탄+","g":"전설","t":["원형"],"p":"장신구","j":"석궁사수"},"서리가시+":{"n":"서리가시+","g":"전설","t":["원형"],"p":"장신구","j":"마법사"},"서약+":{"n":"서약+","g":"전설","t":["원형"],"p":"장신구","j":"힐러"},"설원":{"n":"설원","g":"전설","t":[],"p":"장신구","j":"빙결술사"},"설원+":{"n":"설원+","g":"전설","t":["원형"],"p":"장신구","j":"빙결술사"},"섬광+":{"n":"섬광+","g":"전설","t":["원형"],"p":"장신구","j":"전격술사"},"성전+":{"n":"성전+","g":"전설","t":["원형"],"p":"장신구","j":"사제"},"속박+":{"n":"속박+","g":"전설","t":["원형"],"p":"장신구","j":"암흑술사"},"속주+":{"n":"속주+","g":"전설","t":["원형"],"p":"장신구","j":"악사"},"속행+":{"n":"속행+","g":"전설","t":["원형"],"p":"장신구","j":"듀얼블레이드"},"수레바퀴+":{"n":"수레바퀴+","g":"전설","t":["원형"],"p":"장신구","j":"사제"},"수정+":{"n":"수정+","g":"전설","t":["원형"],"p":"장신구","j":"빙결술사"},"순발력+":{"n":"순발력+","g":"전설","t":["원형"],"p":"장신구","j":"격투가"},"순환":{"n":"순환","g":"전설","t":[],"p":"장신구","j":"악사"},"순환+":{"n":"순환+","g":"전설","t":["원형"],"p":"장신구","j":"악사"},"승천":{"n":"승천","g":"전설","t":[],"p":"장신구","j":"격투가"},"승천+":{"n":"승천+","g":"전설","t":["원형"],"p":"장신구","j":"격투가"},"심연+":{"n":"심연+","g":"전설","t":["원형"],"p":"장신구","j":"암흑술사"},"심판+":{"n":"심판+","g":"전설","t":["원형"],"p":"장신구","j":"사제"},"암석+":{"n":"암석+","g":"전설","t":["원형"],"p":"장신구","j":"마법사"},"압박+":{"n":"압박+","g":"전설","t":["원형"],"p":"장신구","j":"검술사"},"약점+":{"n":"약점+","g":"전설","t":["원형"],"p":"장신구","j":"격투가"},"억압+":{"n":"억압+","g":"전설","t":["원형"],"p":"장신구","j":"힐러"},"얼어붙은바람":{"n":"얼어붙은 바람","g":"전설","t":["신규"],"p":"장신구","j":"빙결술사"},"업화+":{"n":"업화+","g":"전설","t":["원형"],"p":"장신구","j":"수도사"},"역장+":{"n":"역장+","g":"전설","t":["원형"],"p":"장신구","j":"전격술사"},"연쇄+":{"n":"연쇄+","g":"전설","t":["원형"],"p":"장신구","j":"석궁사수"},"열상+":{"n":"열상+","g":"전설","t":["원형"],"p":"장신구","j":"듀얼블레이드"},"열풍+":{"n":"열풍+","g":"전설","t":["원형"],"p":"장신구","j":"화염술사"},"열혈+":{"n":"열혈+","g":"전설","t":["원형"],"p":"장신구","j":"격투가"},"염원":{"n":"염원","g":"전설","t":["신규"],"p":"장신구","j":"수도사"},"영광":{"n":"영광","g":"전설","t":["신규"],"p":"장신구","j":"힐러"},"오로라+":{"n":"오로라+","g":"전설","t":["원형"],"p":"장신구","j":"빙결술사"},"용기":{"n":"용기","g":"전설","t":[],"p":"장신구","j":"기사"},"용기+":{"n":"용기+","g":"전설","t":["원형"],"p":"장신구","j":"기사"},"우레+":{"n":"우레+","g":"전설","t":["원형"],"p":"장신구","j":"마법사"},"운석+":{"n":"운석+","g":"전설","t":["원형"],"p":"장신구","j":"마법사"},"유도":{"n":"유도","g":"전설","t":["신규"],"p":"장신구","j":"장궁병"},"응보+":{"n":"응보+","g":"전설","t":["원형"],"p":"장신구","j":"수도사"},"이중주+":{"n":"이중주+","g":"전설","t":["원형"],"p":"장신구","j":"악사"},"인과+":{"n":"인과+","g":"전설","t":["원형"],"p":"장신구","j":"수도사"},"일도양단":{"n":"일도양단","g":"전설","t":["신규"],"p":"장신구","j":"검술사"},"일섬+":{"n":"일섬+","g":"전설","t":["원형"],"p":"장신구","j":"검술사"},"잔상":{"n":"잔상","g":"전설","t":["신규"],"p":"장신구","j":"궁수"},"장막+":{"n":"장막+","g":"전설","t":["원형"],"p":"장신구","j":"전격술사"},"재빠른+":{"n":"재빠른+","g":"전설","t":["원형"],"p":"장신구","j":"궁수"},"재치+":{"n":"재치+","g":"전설","t":["원형"],"p":"장신구","j":"음유시인"},"잿더미+":{"n":"잿더미+","g":"전설","t":["원형"],"p":"장신구","j":"화염술사"},"전류+":{"n":"전류+","g":"전설","t":["원형"],"p":"장신구","j":"석궁사수"},"전진+":{"n":"전진+","g":"전설","t":["원형"],"p":"장신구","j":"격투가"},"전환+":{"n":"전환+","g":"전설","t":["원형"],"p":"장신구","j":"댄서"},"절단+":{"n":"절단+","g":"전설","t":["원형"],"p":"장신구","j":"대검전사"},"절정":{"n":"절정","g":"전설","t":["신규"],"p":"장신구","j":"악사"},"절제+":{"n":"절제+","g":"전설","t":["원형"],"p":"장신구","j":"암흑술사"},"정열+":{"n":"정열+","g":"전설","t":["원형"],"p":"장신구","j":"댄서"},"정화+":{"n":"정화+","g":"전설","t":["원형"],"p":"장신구","j":"수도사"},"제사장+":{"n":"제사장+","g":"전설","t":["원형"],"p":"장신구","j":"암흑술사"},"조롱+":{"n":"조롱+","g":"전설","t":["원형"],"p":"장신구","j":"음유시인"},"조율+":{"n":"조율+","g":"전설","t":["원형"],"p":"장신구","j":"악사"},"종말":{"n":"종말","g":"전설","t":["신규"],"p":"장신구","j":"마법사"},"종장+":{"n":"종장+","g":"전설","t":["원형"],"p":"장신구","j":"악사"},"주입+":{"n":"주입+","g":"전설","t":["원형"],"p":"장신구","j":"도적"},"중검":{"n":"중검","g":"전설","t":[],"p":"장신구","j":"검술사"},"중검+":{"n":"중검+","g":"전설","t":["원형"],"p":"장신구","j":"검술사"},"즉흥+":{"n":"즉흥+","g":"전설","t":["원형"],"p":"장신구","j":"음유시인"},"증폭+":{"n":"증폭+","g":"전설","t":["원형"],"p":"장신구","j":"마법사"},"지진":{"n":"지진","g":"전설","t":[],"p":"장신구","j":"기사"},"지진+":{"n":"지진+","g":"전설","t":["원형"],"p":"장신구","j":"기사"},"질주+":{"n":"질주+","g":"전설","t":["원형"],"p":"장신구","j":"듀얼블레이드"},"집중+":{"n":"집중+","g":"전설","t":["원형"],"p":"장신구","j":"장궁병"},"집행":{"n":"집행","g":"전설","t":[],"p":"장신구","j":"사제"},"집행+":{"n":"집행+","g":"전설","t":["원형"],"p":"장신구","j":"사제"},"착취+":{"n":"착취+","g":"전설","t":["원형"],"p":"장신구","j":"암흑술사"},"찰나":{"n":"찰나","g":"전설","t":["신규"],"p":"장신구","j":"도적"},"참격+":{"n":"참격+","g":"전설","t":["원형"],"p":"장신구","j":"전사"},"천둥+":{"n":"천둥+","g":"전설","t":["원형"],"p":"장신구","j":"전격술사"},"천침+":{"n":"천침+","g":"전설","t":["원형"],"p":"장신구","j":"듀얼블레이드"},"청염+":{"n":"청염+","g":"전설","t":["원형"],"p":"장신구","j":"화염술사"},"초음파+":{"n":"초음파+","g":"전설","t":["원형"],"p":"장신구","j":"장궁병"},"추적+":{"n":"추적+","g":"전설","t":["원형"],"p":"장신구","j":"궁수"},"축복+":{"n":"축복+","g":"전설","t":["원형"],"p":"장신구","j":"사제"},"축성+":{"n":"축성+","g":"전설","t":["원형"],"p":"장신구","j":"수도사"},"충돌+":{"n":"충돌+","g":"전설","t":["원형"],"p":"장신구","j":"격투가"},"치명적+":{"n":"치명적+","g":"전설","t":["원형"],"p":"장신구","j":"궁수"},"치밀함+":{"n":"치밀함+","g":"전설","t":["원형"],"p":"장신구","j":"도적"},"타락+":{"n":"타락+","g":"전설","t":["원형"],"p":"장신구","j":"암흑술사"},"탄력+":{"n":"탄력+","g":"전설","t":["원형"],"p":"장신구","j":"대검전사"},"탈출+":{"n":"탈출+","g":"전설","t":["원형"],"p":"장신구","j":"궁수"},"텅빈제단":{"n":"텅 빈 제단","g":"전설","t":["신규"],"p":"장신구","j":"암흑술사"},"투척+":{"n":"투척+","g":"전설","t":["원형"],"p":"장신구","j":"도적"},"투혼":{"n":"투혼","g":"전설","t":["신규"],"p":"장신구","j":"격투가"},"파쇄+":{"n":"파쇄+","g":"전설","t":["원형"],"p":"장신구","j":"장궁병"},"파편+":{"n":"파편+","g":"전설","t":["원형"],"p":"장신구","j":"빙결술사"},"패기+":{"n":"패기+","g":"전설","t":["원형"],"p":"장신구","j":"전사"},"평정+":{"n":"평정+","g":"전설","t":["원형"],"p":"장신구","j":"검술사"},"포효+":{"n":"포효+","g":"전설","t":["원형"],"p":"장신구","j":"전사"},"폭격":{"n":"폭격","g":"전설","t":[],"p":"장신구","j":"화염술사"},"폭격+":{"n":"폭격+","g":"전설","t":["원형"],"p":"장신구","j":"화염술사"},"폭발+":{"n":"폭발+","g":"전설","t":["원형"],"p":"장신구","j":"도적"},"폭풍우":{"n":"폭풍우","g":"전설","t":[],"p":"장신구","j":"전격술사"},"폭풍우+":{"n":"폭풍우+","g":"전설","t":["원형"],"p":"장신구","j":"전격술사"},"피바람+":{"n":"피바람+","g":"전설","t":["원형"],"p":"장신구","j":"검술사"},"합주":{"n":"합주","g":"전설","t":[],"p":"장신구","j":"음유시인"},"합주+":{"n":"합주+","g":"전설","t":["원형"],"p":"장신구","j":"음유시인"},"해일+":{"n":"해일+","g":"전설","t":["원형"],"p":"장신구","j":"수도사"},"헌신+":{"n":"헌신+","g":"전설","t":["원형"],"p":"장신구","j":"기사"},"호응":{"n":"호응","g":"전설","t":[],"p":"장신구","j":"장궁병"},"호응+":{"n":"호응+","g":"전설","t":["원형"],"p":"장신구","j":"장궁병"},"화력+":{"n":"화력+","g":"전설","t":["원형"],"p":"장신구","j":"화염술사"},"화약+":{"n":"화약+","g":"전설","t":["원형"],"p":"장신구","j":"석궁사수"},"화음+":{"n":"화음+","g":"전설","t":["원형"],"p":"장신구","j":"음유시인"},"환기+":{"n":"환기+","g":"전설","t":["원형"],"p":"장신구","j":"전격술사"},"환희":{"n":"환희","g":"전설","t":["신규"],"p":"장신구","j":"음유시인"},"회심+":{"n":"회심+","g":"전설","t":["원형"],"p":"장신구","j":"대검전사"},"회오리+":{"n":"회오리+","g":"전설","t":["원형"],"p":"장신구","j":"듀얼블레이드"},"회전+":{"n":"회전+","g":"전설","t":["원형"],"p":"장신구","j":"대검전사"},"흉성+":{"n":"흉성+","g":"전설","t":["원형"],"p":"장신구","j":"악사"},"희생+":{"n":"희생+","g":"전설","t":["원형"],"p":"장신구","j":"사제"},"강철":{"n":"강철","g":"에픽","t":[],"p":"무기","j":"공용"},"검무":{"n":"검무","g":"에픽","t":[],"p":"무기","j":"공용"},"격노":{"n":"격노","g":"에픽","t":[],"p":"무기","j":"공용"},"격전":{"n":"격전","g":"에픽","t":[],"p":"무기","j":"공용"},"결투":{"n":"결투","g":"에픽","t":[],"p":"무기","j":"공용"},"경이":{"n":"경이","g":"에픽","t":[],"p":"무기","j":"공용"},"고통":{"n":"고통","g":"에픽","t":[],"p":"무기","j":"공용"},"궁극":{"n":"궁극","g":"에픽","t":[],"p":"무기","j":"공용"},"극독":{"n":"극독","g":"에픽","t":[],"p":"무기","j":"공용"},"독사":{"n":"독사","g":"에픽","t":[],"p":"무기","j":"공용"},"망각":{"n":"망각","g":"에픽","t":[],"p":"무기","j":"공용"},"밤":{"n":"밤","g":"에픽","t":[],"p":"무기","j":"공용"},"서리바람":{"n":"서리바람","g":"에픽","t":[],"p":"무기","j":"공용"},"선고":{"n":"선고","g":"에픽","t":[],"p":"무기","j":"공용"},"야수":{"n":"야수","g":"에픽","t":[],"p":"무기","j":"공용"},"역병":{"n":"역병","g":"에픽","t":[],"p":"무기","j":"공용"},"연격":{"n":"연격","g":"에픽","t":[],"p":"무기","j":"공용"},"은둔자":{"n":"은둔자","g":"에픽","t":[],"p":"무기","j":"공용"},"적혈":{"n":"적혈","g":"에픽","t":[],"p":"무기","j":"공용"},"전율":{"n":"전율","g":"에픽","t":[],"p":"무기","j":"공용"},"질풍":{"n":"질풍","g":"에픽","t":[],"p":"무기","j":"공용"},"투사":{"n":"투사","g":"에픽","t":[],"p":"무기","j":"공용"},"파괴자":{"n":"파괴자","g":"에픽","t":[],"p":"무기","j":"공용"},"혹한":{"n":"혹한","g":"에픽","t":[],"p":"무기","j":"공용"},"화염":{"n":"화염","g":"에픽","t":[],"p":"무기","j":"공용"},"강렬함":{"n":"강렬함","g":"에픽","t":[],"p":"엠블럼","j":"공용"},"광폭함":{"n":"광폭함","g":"에픽","t":[],"p":"엠블럼","j":"공용"},"굳건함":{"n":"굳건함","g":"에픽","t":[],"p":"엠블럼","j":"공용"},"기력":{"n":"기력","g":"에픽","t":[],"p":"엠블럼","j":"공용"},"기원":{"n":"기원","g":"에픽","t":[],"p":"엠블럼","j":"공용"},"날쌤":{"n":"날쌤","g":"에픽","t":[],"p":"엠블럼","j":"공용"},"비구름":{"n":"비구름","g":"에픽","t":[],"p":"엠블럼","j":"공용"},"용감함":{"n":"용감함","g":"에픽","t":[],"p":"엠블럼","j":"공용"},"우두머리":{"n":"우두머리","g":"에픽","t":[],"p":"엠블럼","j":"공용"},"쾌검":{"n":"쾌검","g":"에픽","t":[],"p":"엠블럼","j":"공용"},"갈퀴발톱":{"n":"갈퀴발톱","g":"에픽","t":[],"p":"방어구","j":"공용"},"격통":{"n":"격통","g":"에픽","t":[],"p":"방어구","j":"공용"},"결핍":{"n":"결핍","g":"에픽","t":[],"p":"방어구","j":"공용"},"근위병":{"n":"근위병","g":"에픽","t":[],"p":"방어구","j":"공용"},"기습":{"n":"기습","g":"에픽","t":[],"p":"방어구","j":"공용"},"끈기":{"n":"끈기","g":"에픽","t":[],"p":"방어구","j":"공용"},"난투":{"n":"난투","g":"에픽","t":[],"p":"방어구","j":"공용"},"돌격대장":{"n":"돌격대장","g":"에픽","t":[],"p":"방어구","j":"공용"},"무도가":{"n":"무도가","g":"에픽","t":[],"p":"방어구","j":"공용"},"발진":{"n":"발진","g":"에픽","t":[],"p":"방어구","j":"공용"},"방호":{"n":"방호","g":"에픽","t":[],"p":"방어구","j":"공용"},"분쇄":{"n":"분쇄","g":"에픽","t":[],"p":"방어구","j":"공용"},"생명":{"n":"생명","g":"에픽","t":[],"p":"방어구","j":"공용"},"성역":{"n":"성역","g":"에픽","t":[],"p":"방어구","j":"공용"},"성채":{"n":"성채","g":"에픽","t":[],"p":"방어구","j":"공용"},"쇄도":{"n":"쇄도","g":"에픽","t":[],"p":"방어구","j":"공용"},"쇠약":{"n":"쇠약","g":"에픽","t":[],"p":"방어구","j":"공용"},"안정":{"n":"안정","g":"에픽","t":[],"p":"방어구","j":"공용"},"압도":{"n":"압도","g":"에픽","t":[],"p":"방어구","j":"공용"},"얼어붙음":{"n":"얼어붙음","g":"에픽","t":[],"p":"방어구","j":"공용"},"여명":{"n":"여명","g":"에픽","t":[],"p":"방어구","j":"공용"},"영약":{"n":"영약","g":"에픽","t":[],"p":"방어구","j":"공용"},"위협":{"n":"위협","g":"에픽","t":[],"p":"방어구","j":"공용"},"응징":{"n":"응징","g":"에픽","t":[],"p":"방어구","j":"공용"},"저격":{"n":"저격","g":"에픽","t":[],"p":"방어구","j":"공용"},"전술가":{"n":"전술가","g":"에픽","t":[],"p":"방어구","j":"공용"},"절개":{"n":"절개","g":"에픽","t":[],"p":"방어구","j":"공용"},"절망":{"n":"절망","g":"에픽","t":[],"p":"방어구","j":"공용"},"제물":{"n":"제물","g":"에픽","t":[],"p":"방어구","j":"공용"},"집념":{"n":"집념","g":"에픽","t":[],"p":"방어구","j":"공용"},"초기":{"n":"초기","g":"에픽","t":[],"p":"방어구","j":"공용"},"초자연":{"n":"초자연","g":"에픽","t":[],"p":"방어구","j":"공용"},"침식":{"n":"침식","g":"에픽","t":[],"p":"방어구","j":"공용"},"파멸":{"n":"파멸","g":"에픽","t":[],"p":"방어구","j":"공용"},"폭풍":{"n":"폭풍","g":"에픽","t":[],"p":"방어구","j":"공용"},"필사":{"n":"필사","g":"에픽","t":[],"p":"방어구","j":"공용"},"해결사":{"n":"해결사","g":"에픽","t":[],"p":"방어구","j":"공용"},"환영":{"n":"환영","g":"에픽","t":[],"p":"방어구","j":"공용"},"황폐":{"n":"황폐","g":"에픽","t":[],"p":"방어구","j":"공용"},"흡혈":{"n":"흡혈","g":"에픽","t":[],"p":"방어구","j":"공용"},"갈채":{"n":"갈채","g":"에픽","t":[],"p":"장신구","j":"댄서"},"격파":{"n":"격파","g":"에픽","t":[],"p":"장신구","j":"격투가"},"관통":{"n":"관통","g":"에픽","t":[],"p":"장신구","j":"검술사"},"광기":{"n":"광기","g":"에픽","t":[],"p":"장신구","j":"암흑술사"},"광전사":{"n":"광전사","g":"에픽","t":[],"p":"장신구","j":"대검전사"},"균열":{"n":"균열","g":"에픽","t":[],"p":"장신구","j":"석궁사수"},"나비":{"n":"나비","g":"에픽","t":[],"p":"장신구","j":"댄서"},"낙화":{"n":"낙화","g":"에픽","t":[],"p":"장신구","j":"검술사"},"날개":{"n":"날개","g":"에픽","t":[],"p":"장신구","j":"사제"},"닻":{"n":"닻","g":"에픽","t":[],"p":"장신구","j":"궁수"},"도관":{"n":"도관","g":"에픽","t":[],"p":"장신구","j":"전격술사"},"독무":{"n":"독무","g":"에픽","t":[],"p":"장신구","j":"도적"},"돌개":{"n":"돌개","g":"에픽","t":[],"p":"장신구","j":"장궁병"},"돌격":{"n":"돌격","g":"에픽","t":[],"p":"장신구","j":"전사"},"땅거미":{"n":"땅거미","g":"에픽","t":[],"p":"장신구","j":"도적"},"매":{"n":"매","g":"에픽","t":[],"p":"장신구","j":"궁수"},"맹공":{"n":"맹공","g":"에픽","t":[],"p":"장신구","j":"전사"},"반격":{"n":"반격","g":"에픽","t":[],"p":"장신구","j":"대검전사"},"방전":{"n":"방전","g":"에픽","t":[],"p":"장신구","j":"전격술사"},"불씨":{"n":"불씨","g":"에픽","t":[],"p":"장신구","j":"화염술사"},"붕괴":{"n":"붕괴","g":"에픽","t":[],"p":"장신구","j":"전사"},"빙검":{"n":"빙검","g":"에픽","t":[],"p":"장신구","j":"빙결술사"},"빙하":{"n":"빙하","g":"에픽","t":[],"p":"장신구","j":"빙결술사"},"빛무리":{"n":"빛무리","g":"에픽","t":[],"p":"장신구","j":"힐러"},"빛줄기":{"n":"빛줄기","g":"에픽","t":[],"p":"장신구","j":"사제"},"서리가시":{"n":"서리가시","g":"에픽","t":[],"p":"장신구","j":"마법사"},"억압":{"n":"억압","g":"에픽","t":[],"p":"장신구","j":"힐러"},"업화":{"n":"업화","g":"에픽","t":[],"p":"장신구","j":"수도사"},"연쇄":{"n":"연쇄","g":"에픽","t":[],"p":"장신구","j":"석궁사수"},"오로라":{"n":"오로라","g":"에픽","t":[],"p":"장신구","j":"빙결술사"},"운석":{"n":"운석","g":"에픽","t":[],"p":"장신구","j":"마법사"},"응보":{"n":"응보","g":"에픽","t":[],"p":"장신구","j":"수도사"},"일섬":{"n":"일섬","g":"에픽","t":[],"p":"장신구","j":"검술사"},"잿더미":{"n":"잿더미","g":"에픽","t":[],"p":"장신구","j":"화염술사"},"조롱":{"n":"조롱","g":"에픽","t":[],"p":"장신구","j":"음유시인"},"종장":{"n":"종장","g":"에픽","t":[],"p":"장신구","j":"악사"},"질주":{"n":"질주","g":"에픽","t":[],"p":"장신구","j":"듀얼블레이드"},"집중":{"n":"집중","g":"에픽","t":[],"p":"장신구","j":"장궁병"},"청염":{"n":"청염","g":"에픽","t":[],"p":"장신구","j":"화염술사"},"초음파":{"n":"초음파","g":"에픽","t":[],"p":"장신구","j":"장궁병"},"충돌":{"n":"충돌","g":"에픽","t":[],"p":"장신구","j":"격투가"},"치명적":{"n":"치명적","g":"에픽","t":[],"p":"장신구","j":"궁수"},"탄력":{"n":"탄력","g":"에픽","t":[],"p":"장신구","j":"대검전사"},"화약":{"n":"화약","g":"에픽","t":[],"p":"장신구","j":"석궁사수"},"화음":{"n":"화음","g":"에픽","t":[],"p":"장신구","j":"음유시인"},"회오리":{"n":"회오리","g":"에픽","t":[],"p":"장신구","j":"듀얼블레이드"},"흉성":{"n":"흉성","g":"에픽","t":[],"p":"장신구","j":"악사"},"강타":{"n":"강타","g":"엘리트","t":[],"p":"무기","j":"공용"},"난타":{"n":"난타","g":"엘리트","t":[],"p":"무기","j":"공용"},"대결":{"n":"대결","g":"엘리트","t":[],"p":"무기","j":"공용"},"맹독":{"n":"맹독","g":"엘리트","t":[],"p":"무기","j":"공용"},"삭풍":{"n":"삭풍","g":"엘리트","t":[],"p":"무기","j":"공용"},"선혈":{"n":"선혈","g":"엘리트","t":[],"p":"무기","j":"공용"},"은총":{"n":"은총","g":"엘리트","t":[],"p":"무기","j":"공용"},"의식":{"n":"의식","g":"엘리트","t":[],"p":"무기","j":"공용"},"전장":{"n":"전장","g":"엘리트","t":[],"p":"무기","j":"공용"},"철":{"n":"철","g":"엘리트","t":[],"p":"무기","j":"공용"},"확산":{"n":"확산","g":"엘리트","t":[],"p":"무기","j":"공용"},"흑월":{"n":"흑월","g":"엘리트","t":[],"p":"무기","j":"공용"},"강력함":{"n":"강력함","g":"엘리트","t":[],"p":"엠블럼","j":"공용"},"강인함":{"n":"강인함","g":"엘리트","t":[],"p":"엠블럼","j":"공용"},"기민함":{"n":"기민함","g":"엘리트","t":[],"p":"엠블럼","j":"공용"},"기술":{"n":"기술","g":"엘리트","t":[],"p":"엠블럼","j":"공용"},"난폭함":{"n":"난폭함","g":"엘리트","t":[],"p":"엠블럼","j":"공용"},"바람":{"n":"바람","g":"엘리트","t":[],"p":"엠블럼","j":"공용"},"손재주":{"n":"손재주","g":"엘리트","t":[],"p":"엠블럼","j":"공용"},"일격":{"n":"일격","g":"엘리트","t":[],"p":"엠블럼","j":"공용"},"흐름":{"n":"흐름","g":"엘리트","t":[],"p":"엠블럼","j":"공용"},"갈퀴":{"n":"갈퀴","g":"엘리트","t":[],"p":"방어구","j":"공용"},"격류":{"n":"격류","g":"엘리트","t":[],"p":"방어구","j":"공용"},"경계":{"n":"경계","g":"엘리트","t":[],"p":"방어구","j":"공용"},"굶주림":{"n":"굶주림","g":"엘리트","t":[],"p":"방어구","j":"공용"},"극복":{"n":"극복","g":"엘리트","t":[],"p":"방어구","j":"공용"},"기묘":{"n":"기묘","g":"엘리트","t":[],"p":"방어구","j":"공용"},"발톱":{"n":"발톱","g":"엘리트","t":[],"p":"방어구","j":"공용"},"사격":{"n":"사격","g":"엘리트","t":[],"p":"방어구","j":"공용"},"사활":{"n":"사활","g":"엘리트","t":[],"p":"방어구","j":"공용"},"송곳니":{"n":"송곳니","g":"엘리트","t":[],"p":"방어구","j":"공용"},"수비":{"n":"수비","g":"엘리트","t":[],"p":"방어구","j":"공용"},"시작":{"n":"시작","g":"엘리트","t":[],"p":"방어구","j":"공용"},"안심":{"n":"안심","g":"엘리트","t":[],"p":"방어구","j":"공용"},"약화":{"n":"약화","g":"엘리트","t":[],"p":"방어구","j":"공용"},"연계":{"n":"연계","g":"엘리트","t":[],"p":"방어구","j":"공용"},"장벽":{"n":"장벽","g":"엘리트","t":[],"p":"방어구","j":"공용"},"재활":{"n":"재활","g":"엘리트","t":[],"p":"방어구","j":"공용"},"투쟁":{"n":"투쟁","g":"엘리트","t":[],"p":"방어구","j":"공용"},"포만":{"n":"포만","g":"엘리트","t":[],"p":"방어구","j":"공용"},"폭주":{"n":"폭주","g":"엘리트","t":[],"p":"방어구","j":"공용"},"흡수":{"n":"흡수","g":"엘리트","t":[],"p":"방어구","j":"공용"},"간결함":{"n":"간결함","g":"엘리트","t":[],"p":"장신구","j":"댄서"},"감쌈":{"n":"감쌈","g":"엘리트","t":[],"p":"장신구","j":"힐러"},"감전":{"n":"감전","g":"엘리트","t":[],"p":"장신구","j":"석궁사수"},"강화":{"n":"강화","g":"엘리트","t":[],"p":"장신구","j":"듀얼블레이드"},"겨울":{"n":"겨울","g":"엘리트","t":[],"p":"장신구","j":"빙결술사"},"결속":{"n":"결속","g":"엘리트","t":[],"p":"장신구","j":"사제"},"고동침":{"n":"고동침","g":"엘리트","t":[],"p":"장신구","j":"힐러"},"고드름":{"n":"고드름","g":"엘리트","t":[],"p":"장신구","j":"빙결술사"},"공명":{"n":"공명","g":"엘리트","t":[],"p":"장신구","j":"악사"},"광휘":{"n":"광휘","g":"엘리트","t":[],"p":"장신구","j":"수도사"},"교활함":{"n":"교활함","g":"엘리트","t":[],"p":"장신구","j":"도적"},"극점":{"n":"극점","g":"엘리트","t":[],"p":"장신구","j":"전사"},"급습":{"n":"급습","g":"엘리트","t":[],"p":"장신구","j":"음유시인"},"기만":{"n":"기만","g":"엘리트","t":[],"p":"장신구","j":"음유시인"},"깜빡임":{"n":"깜빡임","g":"엘리트","t":[],"p":"장신구","j":"마법사"},"끈질김":{"n":"끈질김","g":"엘리트","t":[],"p":"장신구","j":"장궁병"},"낙뢰":{"n":"낙뢰","g":"엘리트","t":[],"p":"장신구","j":"마법사"},"날렵함":{"n":"날렵함","g":"엘리트","t":[],"p":"장신구","j":"궁수"},"내상":{"n":"내상","g":"엘리트","t":[],"p":"장신구","j":"장궁병"},"뇌정":{"n":"뇌정","g":"엘리트","t":[],"p":"장신구","j":"수도사"},"다가옴":{"n":"다가옴","g":"엘리트","t":[],"p":"장신구","j":"댄서"},"도약":{"n":"도약","g":"엘리트","t":[],"p":"장신구","j":"격투가"},"독성":{"n":"독성","g":"엘리트","t":[],"p":"장신구","j":"도적"},"돌진":{"n":"돌진","g":"엘리트","t":[],"p":"장신구","j":"전사"},"맹렬":{"n":"맹렬","g":"엘리트","t":[],"p":"장신구","j":"검술사"},"몰아침":{"n":"몰아침","g":"엘리트","t":[],"p":"장신구","j":"궁수"},"무너짐":{"n":"무너짐","g":"엘리트","t":[],"p":"장신구","j":"장궁병"},"무희":{"n":"무희","g":"엘리트","t":[],"p":"장신구","j":"검술사"},"물결":{"n":"물결","g":"엘리트","t":[],"p":"장신구","j":"힐러"},"박애":{"n":"박애","g":"엘리트","t":[],"p":"장신구","j":"악사"},"반전":{"n":"반전","g":"엘리트","t":[],"p":"장신구","j":"석궁사수"},"발화":{"n":"발화","g":"엘리트","t":[],"p":"장신구","j":"화염술사"},"방해":{"n":"방해","g":"엘리트","t":[],"p":"장신구","j":"석궁사수"},"벼락":{"n":"벼락","g":"엘리트","t":[],"p":"장신구","j":"전격술사"},"보름달":{"n":"보름달","g":"엘리트","t":[],"p":"장신구","j":"듀얼블레이드"},"봉쇄":{"n":"봉쇄","g":"엘리트","t":[],"p":"장신구","j":"대검전사"},"북풍":{"n":"북풍","g":"엘리트","t":[],"p":"장신구","j":"빙결술사"},"분노":{"n":"분노","g":"엘리트","t":[],"p":"장신구","j":"대검전사"},"분출":{"n":"분출","g":"엘리트","t":[],"p":"장신구","j":"화염술사"},"불기둥":{"n":"불기둥","g":"엘리트","t":[],"p":"장신구","j":"화염술사"},"비연":{"n":"비연","g":"엘리트","t":[],"p":"장신구","j":"장궁병"},"산뜻함":{"n":"산뜻함","g":"엘리트","t":[],"p":"장신구","j":"댄서"},"산사태":{"n":"산사태","g":"엘리트","t":[],"p":"장신구","j":"마법사"},"산탄":{"n":"산탄","g":"엘리트","t":[],"p":"장신구","j":"석궁사수"},"서약":{"n":"서약","g":"엘리트","t":[],"p":"장신구","j":"힐러"},"성전":{"n":"성전","g":"엘리트","t":[],"p":"장신구","j":"사제"},"속박":{"n":"속박","g":"엘리트","t":[],"p":"장신구","j":"암흑술사"},"속주":{"n":"속주","g":"엘리트","t":[],"p":"장신구","j":"악사"},"속행":{"n":"속행","g":"엘리트","t":[],"p":"장신구","j":"듀얼블레이드"},"수레바퀴":{"n":"수레바퀴","g":"엘리트","t":[],"p":"장신구","j":"사제"},"수정":{"n":"수정","g":"엘리트","t":[],"p":"장신구","j":"빙결술사"},"순발력":{"n":"순발력","g":"엘리트","t":[],"p":"장신구","j":"격투가"},"압박":{"n":"압박","g":"엘리트","t":[],"p":"장신구","j":"검술사"},"역장":{"n":"역장","g":"엘리트","t":[],"p":"장신구","j":"전격술사"},"열상":{"n":"열상","g":"엘리트","t":[],"p":"장신구","j":"듀얼블레이드"},"열풍":{"n":"열풍","g":"엘리트","t":[],"p":"장신구","j":"화염술사"},"열혈":{"n":"열혈","g":"엘리트","t":[],"p":"장신구","j":"격투가"},"이중주":{"n":"이중주","g":"엘리트","t":[],"p":"장신구","j":"악사"},"인과":{"n":"인과","g":"엘리트","t":[],"p":"장신구","j":"수도사"},"장막":{"n":"장막","g":"엘리트","t":[],"p":"장신구","j":"전격술사"},"재빠름":{"n":"재빠름","g":"엘리트","t":[],"p":"장신구","j":"궁수"},"재치":{"n":"재치","g":"엘리트","t":[],"p":"장신구","j":"음유시인"},"전류":{"n":"전류","g":"엘리트","t":[],"p":"장신구","j":"석궁사수"},"전진":{"n":"전진","g":"엘리트","t":[],"p":"장신구","j":"격투가"},"절단":{"n":"절단","g":"엘리트","t":[],"p":"장신구","j":"대검전사"},"정열":{"n":"정열","g":"엘리트","t":[],"p":"장신구","j":"댄서"},"정화":{"n":"정화","g":"엘리트","t":[],"p":"장신구","j":"수도사"},"즉흥":{"n":"즉흥","g":"엘리트","t":[],"p":"장신구","j":"음유시인"},"증폭":{"n":"증폭","g":"엘리트","t":[],"p":"장신구","j":"마법사"},"참격":{"n":"참격","g":"엘리트","t":[],"p":"장신구","j":"전사"},"천둥":{"n":"천둥","g":"엘리트","t":[],"p":"장신구","j":"전격술사"},"추적":{"n":"추적","g":"엘리트","t":[],"p":"장신구","j":"궁수"},"축성":{"n":"축성","g":"엘리트","t":[],"p":"장신구","j":"수도사"},"치밀함":{"n":"치밀함","g":"엘리트","t":[],"p":"장신구","j":"도적"},"탈출":{"n":"탈출","g":"엘리트","t":[],"p":"장신구","j":"궁수"},"투척":{"n":"투척","g":"엘리트","t":[],"p":"장신구","j":"도적"},"파쇄":{"n":"파쇄","g":"엘리트","t":[],"p":"장신구","j":"장궁병"},"파편":{"n":"파편","g":"엘리트","t":[],"p":"장신구","j":"빙결술사"},"패기":{"n":"패기","g":"엘리트","t":[],"p":"장신구","j":"전사"},"평정":{"n":"평정","g":"엘리트","t":[],"p":"장신구","j":"검술사"},"포효":{"n":"포효","g":"엘리트","t":[],"p":"장신구","j":"전사"},"피바람":{"n":"피바람","g":"엘리트","t":[],"p":"장신구","j":"검술사"},"화력":{"n":"화력","g":"엘리트","t":[],"p":"장신구","j":"화염술사"},"회심":{"n":"회심","g":"엘리트","t":[],"p":"장신구","j":"대검전사"},"회전":{"n":"회전","g":"엘리트","t":[],"p":"장신구","j":"대검전사"},"희생":{"n":"희생","g":"엘리트","t":[],"p":"장신구","j":"사제"},"독":{"n":"독","g":"레어","t":[],"p":"무기","j":"공용"},"바위":{"n":"바위","g":"레어","t":[],"p":"무기","j":"공용"},"불꽃":{"n":"불꽃","g":"레어","t":[],"p":"무기","j":"공용"},"빙결":{"n":"빙결","g":"레어","t":[],"p":"무기","j":"공용"},"전기":{"n":"전기","g":"레어","t":[],"p":"무기","j":"공용"},"강함":{"n":"강함","g":"레어","t":[],"p":"엠블럼","j":"공용"},"단단함":{"n":"단단함","g":"레어","t":[],"p":"엠블럼","j":"공용"},"민첩함":{"n":"민첩함","g":"레어","t":[],"p":"엠블럼","j":"공용"},"잔인함":{"n":"잔인함","g":"레어","t":[],"p":"엠블럼","j":"공용"},"친절함":{"n":"친절함","g":"레어","t":[],"p":"엠블럼","j":"공용"},"결사":{"n":"결사","g":"레어","t":[],"p":"방어구","j":"공용"},"반동":{"n":"반동","g":"레어","t":[],"p":"방어구","j":"공용"},"방벽":{"n":"방벽","g":"레어","t":[],"p":"방어구","j":"공용"},"보호":{"n":"보호","g":"레어","t":[],"p":"방어구","j":"공용"},"불굴":{"n":"불굴","g":"레어","t":[],"p":"방어구","j":"공용"},"선제":{"n":"선제","g":"레어","t":[],"p":"방어구","j":"공용"},"신비":{"n":"신비","g":"레어","t":[],"p":"방어구","j":"공용"},"안전":{"n":"안전","g":"레어","t":[],"p":"방어구","j":"공용"},"저항":{"n":"저항","g":"레어","t":[],"p":"방어구","j":"공용"},"조준":{"n":"조준","g":"레어","t":[],"p":"방어구","j":"공용"},"허기":{"n":"허기","g":"레어","t":[],"p":"방어구","j":"공용"},"격분":{"n":"격분","g":"레어","t":[],"p":"장신구","j":"공용"},"경감":{"n":"경감","g":"레어","t":[],"p":"장신구","j":"공용"},"안도":{"n":"안도","g":"레어","t":[],"p":"장신구","j":"공용"},"암습":{"n":"암습","g":"레어","t":[],"p":"장신구","j":"공용"},"점괘":{"n":"점괘","g":"레어","t":[],"p":"장신구","j":"공용"},"열이":{"n":"열이","g":"미확인","t":[],"p":"방어구","j":"공용"},"자석":{"n":"자석","g":"미확인","t":[],"p":"방어구","j":"공용"}},"new":{"맹위":{"n":"맹위","job":"전사","pct":3.8,"merged":3.8,"rank":8,"skill":"연속 베기"},"대지파괴자":{"n":"대지 파괴자","job":"대검전사","pct":70.1,"merged":74.2,"rank":2,"skill":"가르기"},"일도양단":{"n":"일도양단","job":"검술사","pct":61.1,"merged":95.3,"rank":3,"skill":"강철 쐐기"},"끝없는공세":{"n":"끝없는 공세","job":"기사","pct":59.2,"merged":76.7,"rank":3,"skill":"찌르기"},"잔상":{"n":"잔상","job":"궁수","pct":66.3,"merged":72.1,"rank":3,"skill":"사이드 스텝"},"고압":{"n":"고압","job":"석궁사수","pct":62.1,"merged":67.5,"rank":2,"skill":"버스터 샷"},"유도":{"n":"유도","job":"장궁병","pct":69.3,"merged":80.3,"rank":2,"skill":"플레임 애로우"},"종말":{"n":"종말","job":"마법사","pct":55.3,"merged":91.7,"rank":3,"skill":"파이어 볼"},"불타는별":{"n":"불타는 별","job":"화염술사","pct":63.2,"merged":93.3,"rank":3,"skill":"플래시오버"},"얼어붙은바람":{"n":"얼어붙은 바람","job":"빙결술사","pct":59.1,"merged":64.9,"rank":3,"skill":"글래시어 커터"},"무한한힘":{"n":"무한한 힘","job":"전격술사","pct":60.5,"merged":82.7,"rank":3,"skill":"갈래 번개"},"영광":{"n":"영광","job":"힐러","pct":57.4,"merged":62.1,"rank":3,"skill":"팬텀 페인"},"빛나는손길":{"n":"빛나는 손길","job":"사제","pct":28.2,"merged":29.8,"rank":4,"skill":"디바인 윙"},"염원":{"n":"염원","job":"수도사","pct":64.9,"merged":71.2,"rank":3,"skill":"벽력타"},"텅빈제단":{"n":"텅 빈 제단","job":"암흑술사","pct":32.3,"merged":34.1,"rank":4,"skill":"어둠의 손아귀"},"환희":{"n":"환희","job":"음유시인","pct":67.7,"merged":86.4,"rank":2,"skill":"멜로디 쇼크"},"가벼운몸놀림":{"n":"가벼운 몸놀림","job":"댄서","pct":15.0,"merged":16.1,"rank":5,"skill":"윈드밀"},"절정":{"n":"절정","job":"악사","pct":52.7,"merged":55.2,"rank":3,"skill":"기교: 클라이맥스"},"찰나":{"n":"찰나","job":"도적","pct":72.8,"merged":87.9,"rank":3,"skill":"스크류 대거"},"투혼":{"n":"투혼","job":"격투가","pct":83.0,"merged":91.0,"rank":2,"skill":"백 스텝"},"강습":{"n":"강습","job":"듀얼블레이드","pct":68.0,"merged":84.0,"rank":3,"skill":"더블 크레센트, 라이징 크레센트"}},"newList":[{"n":"맹위","job":"전사","pct":3.8,"merged":3.8,"rank":8,"skill":"연속 베기"},{"n":"대지 파괴자","job":"대검전사","pct":70.1,"merged":74.2,"rank":2,"skill":"가르기"},{"n":"일도양단","job":"검술사","pct":61.1,"merged":95.3,"rank":3,"skill":"강철 쐐기"},{"n":"끝없는 공세","job":"기사","pct":59.2,"merged":76.7,"rank":3,"skill":"찌르기"},{"n":"잔상","job":"궁수","pct":66.3,"merged":72.1,"rank":3,"skill":"사이드 스텝"},{"n":"고압","job":"석궁사수","pct":62.1,"merged":67.5,"rank":2,"skill":"버스터 샷"},{"n":"유도","job":"장궁병","pct":69.3,"merged":80.3,"rank":2,"skill":"플레임 애로우"},{"n":"종말","job":"마법사","pct":55.3,"merged":91.7,"rank":3,"skill":"파이어 볼"},{"n":"불타는 별","job":"화염술사","pct":63.2,"merged":93.3,"rank":3,"skill":"플래시오버"},{"n":"얼어붙은 바람","job":"빙결술사","pct":59.1,"merged":64.9,"rank":3,"skill":"글래시어 커터"},{"n":"무한한 힘","job":"전격술사","pct":60.5,"merged":82.7,"rank":3,"skill":"갈래 번개"},{"n":"영광","job":"힐러","pct":57.4,"merged":62.1,"rank":3,"skill":"팬텀 페인"},{"n":"빛나는 손길","job":"사제","pct":28.2,"merged":29.8,"rank":4,"skill":"디바인 윙"},{"n":"염원","job":"수도사","pct":64.9,"merged":71.2,"rank":3,"skill":"벽력타"},{"n":"텅 빈 제단","job":"암흑술사","pct":32.3,"merged":34.1,"rank":4,"skill":"어둠의 손아귀"},{"n":"환희","job":"음유시인","pct":67.7,"merged":86.4,"rank":2,"skill":"멜로디 쇼크"},{"n":"가벼운 몸놀림","job":"댄서","pct":15.0,"merged":16.1,"rank":5,"skill":"윈드밀"},{"n":"절정","job":"악사","pct":52.7,"merged":55.2,"rank":3,"skill":"기교: 클라이맥스"},{"n":"찰나","job":"도적","pct":72.8,"merged":87.9,"rank":3,"skill":"스크류 대거"},{"n":"투혼","job":"격투가","pct":83.0,"merged":91.0,"rank":2,"skill":"백 스텝"},{"n":"강습","job":"듀얼블레이드","pct":68.0,"merged":84.0,"rank":3,"skill":"더블 크레센트, 라이징 크레센트"}]};
 
 GoombaBot.provider = GoombaBot.provider || {};
 
@@ -3031,7 +4420,7 @@ GoombaBot.provider = GoombaBot.provider || {};
   /** 검색 결과 0건일 때 - 그냥 실패 대신 비슷한 이름을 추천한다 */
   function notFoundReply(chat, keyword, allNames) {
     var suggestions = GoombaBot.search.suggest(allNames, keyword, 3);
-    var lines = [F.emoji.error + ' "' + keyword + '" 검색 결과가 없습니다.'];
+    var lines = [F.emoji.error + ' "' + keyword + '" 검색 결과가 없어요.'];
     if (suggestions.length) {
       lines.push("", "혹시 아래를 찾으셨나요?");
       for (var i = 0; i < suggestions.length; i++) lines.push(F.emoji.search + " " + suggestions[i]);
@@ -3044,7 +4433,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     return String(val);
   }
 
-  var SEARCH_ICON = "\uD83D\uDD0E"; // 쿠짱봇 스타일 검색 아이콘(F.emoji.search=🔍와 다름 - 검색결과 헤더 전용)
+  var SEARCH_ICON = "\uD83D\uDD0E"; // 돋보기 스타일 검색 아이콘(F.emoji.search=🔍와 다름 - 검색결과 헤더 전용)
   var DIVIDER = "----------------";
 
   /** 배열 요소가 문자열이든 {name,...} 객체든 상관없이 이름으로 특정 값을 포함하는지 확인 */
@@ -3174,7 +4563,7 @@ GoombaBot.provider = GoombaBot.provider || {};
    */
   function runCatalogCommand(chat, getAllFn, catLabel, emojiChar, seasonArg) {
     var all = getAllFn();
-    if (all.length === 0) { chat.reply(F.emoji.warn + " " + catLabel + " 데이터를 가져오지 못했습니다. 운영진에게 !진단으로 확인을 요청해주세요."); return; }
+    if (all.length === 0) { chat.reply(F.emoji.warn + " " + catLabel + " 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
 
     var grouped = F.groupBySeasons(all, extractField);
 
@@ -3190,7 +4579,7 @@ GoombaBot.provider = GoombaBot.provider || {};
 
     var matchedSeason = F.matchSeasonArg(grouped.order, seasonArg);
     if (!matchedSeason) {
-      chat.reply(F.emoji.warn + ' "' + seasonArg + '" 시즌을 찾지 못했습니다.\n시즌 목록: ' + grouped.order.map(F.formatSeasonLabel).join(", "));
+      chat.reply(F.emoji.warn + ' "' + seasonArg + '" 시즌을 찾지 못했어요.\n시즌 목록: ' + grouped.order.map(F.formatSeasonLabel).join(", "));
       return;
     }
 
@@ -3198,7 +4587,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     var names = sortKo(items.map ? items.map(nameOf) : (function () { var r = []; for (var j = 0; j < items.length; j++) r.push(nameOf(items[j])); return r; })());
     var blocks = names.map ? names.map(function (n) { return "• " + n; }) : (function () { var r = []; for (var k = 0; k < names.length; k++) r.push("• " + names[k]); return r; })();
 
-    var chunks = F.chunkLines(blocks, 1200);
+    var chunks = F.chunkLines(blocks, 860);
     for (var c = 0; c < chunks.length; c++) {
       var header = "\uD83D\uDCD8 " + F.formatSeasonLabel(matchedSeason) + " " + catLabel + " 도감 (" + items.length + "개)" + (chunks.length > 1 ? " " + (c + 1) + "/" + chunks.length : "");
       chat.reply(header + "\n\n" + chunks[c].join("\n"));
@@ -3235,7 +4624,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     if (!keyword) { chat.reply(F.usageBlock(usageExamples)); return; }
 
     var all = getAllFn();
-    if (all.length === 0) { chat.reply(F.emoji.warn + " " + catLabel + " 데이터를 가져오지 못했습니다. 운영진에게 !진단으로 확인을 요청해주세요."); return; }
+    if (all.length === 0) { chat.reply(F.emoji.warn + " " + catLabel + " 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
 
     var exactMatches = findExactMatchesFast(all, keyword);
 
@@ -3271,7 +4660,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     for (var i = 0; i < entries.length; i++) { if (uniqueNames.indexOf(entries[i].name) === -1) uniqueNames.push(entries[i].name); }
     var lines = [F.emoji.search + " '" + keyword + "' 검색 결과 (" + uniqueNames.length + "개)", ""];
     for (var j = 0; j < Math.min(uniqueNames.length, SEARCH_LIST_LIMIT); j++) lines.push((j + 1) + ". " + uniqueNames[j]);
-    lines.push("", "원하는 " + catLabel + "을(를) 다시 입력해주세요.");
+    lines.push("", "원하는 " + catLabel + " 이름을 다시 입력해 주세요.");
     chat.reply(lines.join("\n"));
   }
 
@@ -3285,100 +4674,391 @@ GoombaBot.provider = GoombaBot.provider || {};
     if (chat && chat._debugStages) chat._debugStages.push(label + ": " + elapsedMs + "ms");
   }
 
-  function buildRuneCard(chat, item, seasonLabel) {
-    var tUsage0 = Date.now();
-    var usage = P.findUsageFor(nameOf(item));
-    if (usage !== null) item.usageRate = usage + "%"; // 별도 API에서 온 값을 합성 필드로 주입
-    markStage(chat, "사용률 조회", Date.now() - tUsage0);
+  // ===== 시즌3 룬 검색 (2026-12-30 개편) =====
+  // - !룬 고대 유령 용 / !룬 원형 붕괴+ / !룬 신규 맹위 / !룬 붕괴+ / !룬 죽음 모두 지원
+  // - season:"2" 필터는 시즌3 룬에도 2가 오므로 거르는 용도로만 쓰고, 분류는 RUNE_CLASS로 판별
+  // - 같은 이름 룬이 여러 종이면(원형/구버전 등) 합치지 않고 기본 능력치·공통 효과로 나눠 보여준다
+  var GRADE_WORD_BY_CODE = { "01": "일반", "02": "레어", "03": "엘리트", "04": "에픽", "05": "전설", "07": "전설", "08": "신화" };
+  var CATEGORY_WORD_BY_CODE = { "01": "무기", "02": "방어구", "03": "장신구", "04": "엠블럼" };
+  var RUNE_PART_ORDER = ["무기", "방어구", "엠블럼", "장신구"];
 
-    // 이 룬을 필요로 하는 룬워드 역참조("사용되는 룬워드") - Map 인덱스로 O(1) 조회
-    // (예전에는 룬워드 전체(198건 등)를 매번 순회했음 - getRuneWordIndex()로 개선)
-    var tIndex0 = Date.now();
-    var runeName = nameOf(item);
+  function runeNorm(s) { return String(s).replace(/\s+/g, "").toLowerCase(); }
+  function runeClassOf(name) {
+    var key = runeNorm(name).replace(/^원형:/, "");
+    if (RUNE_CLASS.map && RUNE_CLASS.map.hasOwnProperty(key)) return RUNE_CLASS.map[key];
+    return null;
+  }
+  function runeTagsOf(item) {
+    var name = nameOf(item);
+    var c = runeClassOf(name);
+    var tags = (c && c.t) ? c.t.slice() : [];
+    if (String(name).indexOf("+") !== -1 && tags.indexOf("원형") === -1) tags.push("원형");
+    return tags;
+  }
+  function runeGradeOf(item) {
+    var c = runeClassOf(nameOf(item));
+    if (c && c.g) return c.g;
+    return GRADE_WORD_BY_CODE[String(item.grade || "")] || "";
+  }
+  function runePartOf(item) {
+    var c = runeClassOf(nameOf(item));
+    if (c && c.p) return c.p;
+    return CATEGORY_WORD_BY_CODE[String(item.category || "")] || "";
+  }
+  function runeJobOf(item) {
+    var c = runeClassOf(nameOf(item));
+    if (c && c.j) return c.j;
+    return "공용";
+  }
+  function cleanRuneText(s) {
+    s = String(s || "");
+    s = s.replace(/<br\s*\/?>/gi, "\n");
+    s = s.replace(/<[^>]+>/g, "");
+    s = s.replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&#39;/g, "'");
+    s = s.replace(/[ \t]+\n/g, "\n").replace(/\n\n\n+/g, "\n\n");
+    return s.replace(/^\s+|\s+$/g, "");
+  }
+  function runePctText(p) {
+    var v = Math.round(Number(p) * 10) / 10;
+    return (v === Math.floor(v)) ? String(v) : v.toFixed(1);
+  }
+  function runeHeadTag(item) {
+    var bits = [];
+    var g = runeGradeOf(item);
+    if (g) bits.push(g);
+    var tags = runeTagsOf(item);
+    var name = String(nameOf(item));
+    if (tags.indexOf("원형") !== -1 && name.indexOf("+") === -1) bits.push("원형");
+    if (tags.indexOf("고대") !== -1) bits.push("고대");
+    if (tags.indexOf("신규") !== -1) bits.push("신규");
+    return bits.join(" · ");
+  }
+  function runeListSuffix(item) {
+    var tags = runeTagsOf(item);
+    if (tags.indexOf("신규") !== -1) return "(신규)";
+    if (tags.indexOf("고대") !== -1) return "(고대)";
+    if (runeGradeOf(item) === "신화") return "(신화)";
+    if (tags.indexOf("원형") !== -1 && String(nameOf(item)).indexOf("+") === -1) return "(원형)";
+    return "";
+  }
+  function sendRuneChunks(chat, header, bodyLines, limit) {
+    limit = limit || 900;
+    var budget = limit - String(header).length - 14;
+    if (budget < 200) budget = 200;
+    var chunks = F.chunkLines(bodyLines, budget);
+    if (!chunks.length) { chat.reply(header); return; }
+    if (chunks.length === 1) { chat.reply(header + "\n" + chunks[0].join("\n")); return; }
+    for (var i = 0; i < chunks.length; i++) {
+      chat.reply(header + " (" + (i + 1) + "/" + chunks.length + ")\n" + chunks[i].join("\n"));
+    }
+  }
+  function buildRuneWordsLine(item) {
     var index = P.getRuneWordIndex();
-    markStage(chat, "룬워드 인덱스 준비(getRuneWords+Map 생성, 캐시되면 즉시)", Date.now() - tIndex0);
+    var words = index[nameOf(item)] || [];
+    if (!words.length) return null;
+    var names = [];
+    for (var i = 0; i < words.length && i < 6; i++) names.push(nameOf(words[i]));
+    return "\uD83E\uDDE9 룬워드: " + names.join(" · ") + (words.length > 6 ? " 외 " + (words.length - 6) + "개" : "");
+  }
+  function buildSingleRuneLines(item) {
+    var name = nameOf(item);
+    var lines = [];
+    var g = runeGradeOf(item);
+    var ge = g ? F.gradeEmoji(g) : null;
+    var head = (ge ? ge + " " : "") + name;
+    var ht = runeHeadTag(item);
+    if (ht) head += " [" + ht + "]";
+    lines.push(head);
+    var info = [];
+    if (runePartOf(item)) info.push(runePartOf(item));
+    if (item.stars_value) info.push("★" + item.stars_value);
+    var job = runeJobOf(item);
+    if (job && job !== "공용") info.push(job + " 전용");
+    if (info.length) lines.push(info.join(" · "));
+    var desc = cleanRuneText(item.description);
+    if (desc) {
+      lines.push("");
+      var dl = desc.split("\n");
+      for (var i = 0; i < dl.length; i++) lines.push(dl[i]);
+    }
+    var wl = buildRuneWordsLine(item);
+    if (wl) lines.push("", wl);
+    return lines;
+  }
+  function buildMultiRuneLines(items) {
+    var first = items[0];
+    var name = nameOf(first);
+    var lines = [];
+    var gradeSet = [];
+    for (var gi = 0; gi < items.length; gi++) {
+      var gg = runeGradeOf(items[gi]);
+      if (gg && gradeSet.indexOf(gg) === -1) gradeSet.push(gg);
+    }
+    var tags = runeTagsOf(first);
+    var bits = gradeSet.slice();
+    if (tags.indexOf("원형") !== -1 && name.indexOf("+") === -1) bits.push("원형");
+    if (tags.indexOf("고대") !== -1) bits.push("고대");
+    if (tags.indexOf("신규") !== -1) bits.push("신규");
+    var g0 = gradeSet[0] || "";
+    var ge0 = g0 ? F.gradeEmoji(g0) : null;
+    var head = (ge0 ? ge0 + " " : "") + name;
+    if (bits.length) head += " [" + bits.join(" · ") + "]";
+    head += " · " + items.length + "종";
+    lines.push(head);
+    var info = [];
+    if (runePartOf(first)) info.push(runePartOf(first));
+    var stars = [];
+    for (var si = 0; si < items.length; si++) {
+      if (items[si].stars_value && stars.indexOf(items[si].stars_value) === -1) stars.push(items[si].stars_value);
+    }
+    if (stars.length === 1) info.push("★" + stars[0]);
+    else if (stars.length) info.push("★" + stars.join("/"));
+    var job = runeJobOf(first);
+    if (job && job !== "공용") info.push(job + " 전용");
+    if (info.length) lines.push(info.join(" · "));
 
-    var tMatch0 = Date.now();
-    var matchedWords = index[runeName] || [];
-    var usedInWordsLines = [];
-    for (var w = 0; w < matchedWords.length; w++) {
-      usedInWordsLines.push(nameOf(matchedWords[w]));
-      var effects = extractField(matchedWords[w], ["effects", "effect"]);
-      if (effects) {
-        var effLines = F.objectSummary(effects, "\n").split("\n");
-        for (var el = 0; el < effLines.length; el++) usedInWordsLines.push("• " + effLines[el]);
+    var parts = [];
+    for (var pi = 0; pi < items.length; pi++) {
+      var d = cleanRuneText(items[pi].description);
+      var idx = d.indexOf("\n");
+      parts.push({ first: idx === -1 ? d : d.substring(0, idx), rest: idx === -1 ? "" : d.substring(idx + 1) });
+    }
+    var sameRest = true;
+    for (var ri = 1; ri < parts.length; ri++) {
+      if (parts[ri].rest !== parts[0].rest) sameRest = false;
+    }
+    if (sameRest) {
+      lines.push("", "기본 능력치");
+      for (var vi = 0; vi < items.length; vi++) {
+        var gv = runeGradeOf(items[vi]);
+        var vtag = (gradeSet.length > 1 && gv) ? "[" + gv + "] " : "";
+        lines.push("• " + vtag + "★" + (items[vi].stars_value || "?") + " · " + parts[vi].first);
+      }
+      if (parts[0].rest) {
+        lines.push("", "공통 효과");
+        var rl = parts[0].rest.split("\n");
+        for (var rj = 0; rj < rl.length; rj++) lines.push(rl[rj]);
+      }
+    } else {
+      for (var di = 0; di < items.length; di++) {
+        var gg2 = runeGradeOf(items[di]);
+        lines.push("", "──── " + (di + 1) + " · " + (gg2 || "룬") + " ★" + (items[di].stars_value || "?") + " ────");
+        lines.push("기본 능력치: " + parts[di].first);
+        if (parts[di].rest) {
+          var dl2 = parts[di].rest.split("\n");
+          for (var dj = 0; dj < dl2.length; dj++) lines.push(dl2[dj]);
+        }
       }
     }
-    markStage(chat, "룬워드 매칭(Map 조회)", Date.now() - tMatch0);
-
-    // ⚠️ 룬은 실제로 전설/신화 등급만 검색되므로, 이 두 등급일 때만 태그를 보여준다
-    // (그 외 등급값은 내부코드일 수 있어 지어내지 않고 그냥 생략). 등급+시즌을
-    // "[전설 시즌2]" 한 태그로 합쳐서 보여준다(등급/시즌 태그를 따로 안 나눔).
-    var rawGrade = extractField(item, ["grade", "rarity", "tier"]);
-    var showGrade = (rawGrade === "전설" || rawGrade === "신화") ? rawGrade : null;
-    var gradeIcon = showGrade ? F.gradeEmoji(showGrade) : null;
-    var combinedTag = [showGrade, seasonLabel].filter(function (v) { return !!v; }).join(" ");
-
-    var tCard0 = Date.now();
-    var card = formatDetailCard(F.emoji.rune, item, {
-      bodyField: "description",
-      order: ["part", "drop_location", "effect", "usageRate"],
-      sections: [{ title: "\uD83E\uDDE9 룬 워드", lines: usedInWordsLines }],
-      namePrefix: gradeIcon,
-      gradeTag: combinedTag || null
-    });
-    markStage(chat, "카드 조립(formatDetailCard)", Date.now() - tCard0);
-    return card;
+    var wl = buildRuneWordsLine(first);
+    if (wl) lines.push("", wl);
+    return lines;
+  }
+  function sendNewRuneList(chat) {
+    var list = RUNE_CLASS.newList || [];
+    var lines = ["기준 " + (RUNE_CLASS.asOf || "2026-12-30") + " · 에린넷 채용률 %", ""];
+    for (var i = 0; i < list.length; i++) {
+      lines.push((i + 1) + ". " + list[i].job + " — " + list[i].n + " " + runePctText(list[i].pct) + "% (" + list[i].rank + "위)");
+    }
+    lines.push("", "자세히 보기: !룬 신규 " + (list.length ? list[0].n : "맹위"));
+    sendRuneChunks(chat, "\uD83C\uDF40 시즌3 신규 장신구 룬 " + list.length + "종", lines, 900);
+  }
+  function sendTagGuide(chat, tag) {
+    var names = [], parts = {};
+    for (var key in RUNE_CLASS.map) {
+      if (!RUNE_CLASS.map.hasOwnProperty(key)) continue;
+      var c = RUNE_CLASS.map[key];
+      if ((c.t || []).indexOf(tag) === -1) continue;
+      names.push(c.n);
+      if (c.p) parts[c.p] = (parts[c.p] || 0) + 1;
+    }
+    var partText = [];
+    for (var p = 0; p < RUNE_PART_ORDER.length; p++) {
+      if (parts[RUNE_PART_ORDER[p]]) partText.push(RUNE_PART_ORDER[p] + " " + parts[RUNE_PART_ORDER[p]]);
+    }
+    var lines = [];
+    if (tag === "고대") {
+      lines.push("고대룬 " + names.length + "종 · 기준 " + (RUNE_CLASS.asOf || "2026-12-30") + " (위키DB)");
+      if (partText.length) lines.push("부위: " + partText.join(" · "));
+      lines.push("", "이름을 붙여서 검색해요. 예)");
+      lines.push("!룬 고대 유령 용");
+      lines.push("!룬 고대 돌비늘 독사");
+      lines.push("!룬 고대 다섯 번째 계절");
+      lines.push("", "※ 고대룬은 장신구에 없어요. 장신구는 시즌3 신규 룬 → !룬 신규");
+      sendRuneChunks(chat, "\uD83E\uDEA8 시즌3 고대룬", lines, 900);
+      return;
+    }
+    lines.push("원형룬 " + names.length + "종 · 기준 " + (RUNE_CLASS.asOf || "2026-12-30") + " (위키DB)");
+    lines.push("시즌2 ★10 룬의 원형 버전이에요. 이름 뒤에 +가 붙어요(일부는 같은 이름).");
+    if (partText.length) lines.push("부위: " + partText.join(" · "));
+    lines.push("", "검색 예)");
+    lines.push("!룬 원형 붕괴+");
+    lines.push("!룬 원형 평정+");
+    lines.push("!룬 붕괴+");
+    sendRuneChunks(chat, "✨ 원형룬", lines, 900);
+  }
+  function parseRuneTagToken(tok) {
+    var t = String(tok);
+    if (t === "고대" || t === "고대룬") return "고대";
+    if (t === "원형" || t === "원형룬") return "원형";
+    if (t === "신규" || t === "신규룬" || t === "시즌3") return "신규";
+    return null;
+  }
+  function findRuneExact(items, kwNorm) {
+    var out = [];
+    for (var i = 0; i < items.length; i++) {
+      if (runeNorm(nameOf(items[i])) === kwNorm) out.push(items[i]);
+    }
+    return out;
+  }
+  function findRuneVariant(items, kwNorm) {
+    var out = [];
+    if (!kwNorm) return out;
+    var kwHasPlus = kwNorm.charAt(kwNorm.length - 1) === "+";
+    var kwBase = kwHasPlus ? kwNorm.substring(0, kwNorm.length - 1) : kwNorm;
+    for (var i = 0; i < items.length; i++) {
+      var nm = runeNorm(nameOf(items[i]));
+      if (kwHasPlus && nm === kwBase) { out.push(items[i]); continue; }
+      if (!kwHasPlus && nm === kwBase + "+") out.push(items[i]);
+    }
+    return out;
+  }
+  function findRunePartial(items, kwNorm) {
+    var out = [];
+    if (!kwNorm) return out;
+    for (var i = 0; i < items.length; i++) {
+      if (runeNorm(nameOf(items[i])).indexOf(kwNorm) !== -1) out.push(items[i]);
+    }
+    return out;
+  }
+  function uniqueRuneGroups(items) {
+    var groups = [], seen = {};
+    for (var i = 0; i < items.length; i++) {
+      var key = runeNorm(nameOf(items[i]));
+      if (!seen[key]) { seen[key] = { name: nameOf(items[i]), items: [] }; groups.push(seen[key]); }
+      seen[key].items.push(items[i]);
+    }
+    return groups;
+  }
+  function showRuneCandidates(chat, keyword, items, tagFilter) {
+    var groups = uniqueRuneGroups(items);
+    var lines = ["\uD83D\uDD0D '" + keyword + "' 검색 결과 (" + groups.length + "개)", ""];
+    for (var i = 0; i < groups.length && i < 12; i++) {
+      var g = groups[i];
+      lines.push((i + 1) + ". " + g.name + runeListSuffix(g.items[0]));
+    }
+    if (groups.length > 12) lines.push("… 외 " + (groups.length - 12) + "개");
+    lines.push("", "원하는 룬 이름을 다시 입력해 주세요. 예) !룬 " + groups[0].name);
+    chat.reply(lines.join("\n"));
+  }
+  function notFoundRune(chat, keyword, pool) {
+    var suggestions = GoombaBot.search.suggest(allNamesOf(pool), keyword, 3);
+    var lines = [F.emoji.error + ' "' + keyword + '" 룬은 없어요.'];
+    if (suggestions.length) {
+      lines.push("", "혹시 이 룬을 찾으셨나요?");
+      for (var i = 0; i < suggestions.length; i++) lines.push(F.emoji.search + " " + suggestions[i]);
+    }
+    lines.push("", "고대·원형·신규 룬은 앞에 태그를 붙여도 돼요. 예) !룬 고대 유령 용");
+    chat.reply(lines.join("\n"));
+  }
+  function renderRuneMatches(chat, keyword, matched) {
+    var groups = uniqueRuneGroups(matched);
+    if (groups.length === 1) {
+      var g = groups[0];
+      var bodyLines = g.items.length > 1 ? buildMultiRuneLines(g.items) : buildSingleRuneLines(g.items[0]);
+      sendRuneChunks(chat, SEARCH_ICON + " " + g.name, bodyLines, 900);
+      return;
+    }
+    var allLines = [];
+    for (var i = 0; i < groups.length; i++) {
+      if (i > 0) allLines.push("", DIVIDER, "");
+      var gl = groups[i].items.length > 1 ? buildMultiRuneLines(groups[i].items) : buildSingleRuneLines(groups[i].items[0]);
+      allLines.push.apply(allLines, gl);
+    }
+    sendRuneChunks(chat, SEARCH_ICON + " " + keyword, allLines, 900);
   }
 
   function runeSearchExecuteInner(chat) {
     var args = chat.args;
     if (String(args[0]) === "도감") { runCatalogCommand(chat, P.getRunes, "룬", F.emoji.rune, args[1]); return; }
+    if (String(args[0]) === "티어") {
+      if (GoombaBot.commands && GoombaBot.commands["룬티어"]) GoombaBot.commands["룬티어"].execute(chat);
+      return;
+    }
 
-    var keyword = args.join(" ").trim();
-    if (!keyword) { chat.reply(F.usageBlock(["!룬 화염", "!룬 도감"])); return; }
+    var tokens = [];
+    for (var ti = 0; ti < args.length; ti++) { var tk = String(args[ti]).trim(); if (tk) tokens.push(tk); }
+    if (!tokens.length) { chat.reply(F.usageBlock(["!룬 화염", "!룬 고대 유령 용", "!룬 원형 붕괴+", "!룬 신규", "!룬 도감"])); return; }
 
-    var tGetRunes0 = Date.now();
     var allSeasons = P.getRunes();
-    markStage(chat, "getRunes()", Date.now() - tGetRunes0);
-    if (allSeasons.length === 0) { chat.reply(F.emoji.warn + " 룬 데이터를 가져오지 못했습니다. 운영진에게 !진단으로 확인을 요청해주세요."); return; }
+    if (allSeasons.length === 0) { chat.reply(F.emoji.warn + " 룬 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
 
-    // ⚠️ 검색은 시즌2만 대상으로 한다(시즌0/1은 코드에 남아있지만 기본 검색에서
-    // 제외 - 사용자 요청). 도감(!룬 도감)은 이 필터의 영향을 안 받고 여전히 전체
-    // 시즌을 다 보여준다(그건 원래 시즌 골라보는 기능이라 그대로 둔다).
-    var all = [];
+    // season:"2"는 시즌3 룬도 2로 오기 때문에 "최신 시즌만 보기" 용도로만 쓴다.
+    var pool = [];
     for (var ai = 0; ai < allSeasons.length; ai++) {
-      if (F.seasonNumber(extractField(allSeasons[ai], ["season"])) === GoombaBotConfig.currentSeason) all.push(allSeasons[ai]);
+      if (F.seasonNumber(extractField(allSeasons[ai], ["season"])) === GoombaBotConfig.currentSeason) pool.push(allSeasons[ai]);
     }
-    if (all.length === 0) all = allSeasons; // 혹시 시즌2 데이터가 하나도 없으면 안전하게 전체로 폴백
+    if (!pool.length) pool = allSeasons;
 
-    var tExact0 = Date.now();
-    var exactMatches = findExactMatchesFast(all, keyword);
-    markStage(chat, "룬 검색(정확일치, 전체순회)", Date.now() - tExact0);
+    var tagFilter = null, nameTokens = [];
+    for (var ki = 0; ki < tokens.length; ki++) {
+      var tg = parseRuneTagToken(tokens[ki]);
+      if (tg && !tagFilter) tagFilter = tg; else nameTokens.push(tokens[ki]);
+    }
+    if (tagFilter && !nameTokens.length) {
+      if (tagFilter === "신규") sendNewRuneList(chat);
+      else sendTagGuide(chat, tagFilter);
+      return;
+    }
 
-    if (exactMatches.length === 0) {
-      var results = GoombaBot.search.fuzzyFilter(all, keyword, nameOf); // 유사검색도 시즌2 데이터에서만(P.searchRunes는 전체시즌이라 안 씀)
-      if (results.length === 0) { notFoundReply(chat, keyword, allNamesOf(all)); return; }
-      var deduped = F.dedupeBySeasonalContent(results, extractField, nameOf);
-      if (deduped.length !== 1) {
-        showSimilarNamesOnly(chat, keyword, results, "룬");
-        return;
+    var keyword = nameTokens.join(" ").trim();
+    var kwNorm = runeNorm(keyword);
+    var candidates = pool;
+    if (tagFilter) {
+      candidates = [];
+      for (var ci = 0; ci < pool.length; ci++) {
+        if (runeTagsOf(pool[ci]).indexOf(tagFilter) !== -1) candidates.push(pool[ci]);
       }
-      exactMatches = results; // 부분일치였지만 결국 1개로 좁혀졌으니 정확일치처럼 그대로 처리
     }
 
-    var tResolve0 = Date.now();
-    var resolved = F.resolveSeasonalDisplay(exactMatches, extractField, nameOf, GoombaBotConfig.currentSeason);
-    markStage(chat, "시즌 병합/분리 처리", Date.now() - tResolve0);
+    var matched = findRuneExact(candidates, kwNorm);
+    if (!matched.length) matched = findRuneVariant(candidates, kwNorm);
 
-    var tRender0 = Date.now();
-    renderSeasonalResult(chat, keyword, resolved, function (item, seasonLabel) { return buildRuneCard(chat, item, seasonLabel); });
-    markStage(chat, "메시지 생성+reply(카드조립 포함)", Date.now() - tRender0);
+    if (!matched.length) {
+      var partial = findRunePartial(candidates, kwNorm);
+      if (!partial.length && tagFilter) {
+        var partialNoTag = findRunePartial(pool, kwNorm);
+        if (partialNoTag.length) {
+          showRuneCandidates(chat, keyword, partialNoTag, tagFilter);
+          return;
+        }
+      }
+      if (!partial.length) {
+        // 시즌0/1 구버전 룬까지 한 번 더 확인
+        var oldCand = allSeasons;
+        if (tagFilter) {
+          oldCand = [];
+          for (var oi = 0; oi < allSeasons.length; oi++) {
+            if (runeTagsOf(allSeasons[oi]).indexOf(tagFilter) !== -1) oldCand.push(allSeasons[oi]);
+          }
+        }
+        matched = findRuneExact(oldCand, kwNorm);
+        if (!matched.length) matched = findRuneVariant(oldCand, kwNorm);
+        if (!matched.length) partial = findRunePartial(oldCand, kwNorm);
+      }
+      if (!matched.length) {
+        if (!partial.length) { notFoundRune(chat, keyword, pool); return; }
+        var ug = uniqueRuneGroups(partial);
+        if (ug.length === 1) matched = partial;
+        else { showRuneCandidates(chat, keyword, partial, tagFilter); return; }
+      }
+    }
+    renderRuneMatches(chat, keyword, matched);
   }
 
   /**
    * ⚠️ !속도진단(별도 명령어)이 아니라 "실제 !룬 호출 그 자체"의 소요시간을 재는 용도.
-   * !디버그모드 켜기가 켜져있을 때만, 기존 응답 뒤에 타이밍을 별도 메시지로 덧붙인다
+   * !디버그모드 켜기가 켜져 있을 때만, 기존 응답 뒤에 타이밍을 별도 메시지로 덧붙인다
    * (꺼져있으면 기존 출력과 완전히 동일 - UX 변화 없음).
    */
   function runeSearchExecute(chat) {
@@ -3402,8 +5082,8 @@ GoombaBot.provider = GoombaBot.provider || {};
 
   // ---- !룬 ----
   GoombaBot.registerCommand("룬", {
-    category: "정보", summary: "룬 검색 (설명/추천직업/사용률/관련 룬워드 전체 표시)", usage: ["!룬 화염", "!룬 도감"],
-    detail: { title: F.emoji.rune + " 룬 검색", examples: ["!룬 화염", "!룬 도감", "!룬 도감 시즌1"], features: ["이름이 정확히 일치하면 바로 상세를 보여줍니다(현재 시즌 우선)", "이 룬을 쓰는 룬워드까지 한 번에 보여줍니다", "!룬 도감으로 시즌별 전체 목록"] },
+    category: "정보", summary: "룬 검색 (효과·관련 룬워드)", usage: ["!룬 화염", "!룬 고대 유령 용", "!룬 신규", "!룬 도감"],
+    detail: { title: F.emoji.rune + " 룬 검색", examples: ["!룬 화염", "!룬 고대 유령 용", "!룬 원형 붕괴+", "!룬 신규", "!룬 도감"], features: ["이름이 일치하면 바로 상세를 보여줘요 (+는 원형룬, 고대·신규는 앞에 태그로 필터)", "!룬 신규 → 시즌3 신규 장신구 룬 21종 / !룬 고대 · !룬 원형 → 안내와 검색 팁", "같은 이름 룬이 여러 종이면 기본 능력치·공통 효과로 나눠 보여줘요", "이 룬을 쓰는 룬워드까지 한 번에 · !룬 도감으로 시즌별 전체 목록"] },
     execute: runeSearchExecute
   });
 
@@ -3422,7 +5102,7 @@ GoombaBot.provider = GoombaBot.provider || {};
 
       var keyword = args.join(" ").trim();
       var all = P.getRuneWords();
-      if (all.length === 0) { chat.reply(F.emoji.warn + " 룬워드 데이터를 가져오지 못했습니다. 운영진에게 !진단으로 확인을 요청해주세요."); return; }
+      if (all.length === 0) { chat.reply(F.emoji.warn + " 룬워드 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
 
       var exactMatches = findExactMatchesFast(all, keyword);
 
@@ -3466,7 +5146,7 @@ GoombaBot.provider = GoombaBot.provider || {};
    */
   function runFieldCatalogCommand(chat, getAllFn, catLabel, emojiChar, fieldArg, candidateKeys, presetOrder, labelFn) {
     var all = getAllFn();
-    if (all.length === 0) { chat.reply(F.emoji.warn + " " + catLabel + " 데이터를 가져오지 못했습니다. 운영진에게 !진단으로 확인을 요청해주세요."); return; }
+    if (all.length === 0) { chat.reply(F.emoji.warn + " " + catLabel + " 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
 
     var grouped = F.groupByField(all, extractField, candidateKeys, presetOrder);
     var displayOrder = grouped.order.map(function (raw) { return labelFn ? labelFn(raw) : raw; });
@@ -3486,7 +5166,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     var matchedRaw = matchedDisplay ? grouped.order[displayOrder.indexOf(matchedDisplay)] : F.matchFieldArg(grouped.order, fieldArg);
 
     if (!matchedRaw) {
-      chat.reply(F.emoji.warn + ' "' + fieldArg + '" 분류를 찾지 못했습니다.\n분류 목록: ' + displayOrder.join(", "));
+      chat.reply(F.emoji.warn + ' "' + fieldArg + '" 분류를 찾지 못했어요.\n분류 목록: ' + displayOrder.join(", "));
       return;
     }
 
@@ -3495,7 +5175,7 @@ GoombaBot.provider = GoombaBot.provider || {};
     var names = sortKo(items.map ? items.map(nameOf) : (function () { var r = []; for (var j = 0; j < items.length; j++) r.push(nameOf(items[j])); return r; })());
     var blocks = names.map ? names.map(function (n) { return "• " + n; }) : (function () { var r = []; for (var k = 0; k < names.length; k++) r.push("• " + names[k]); return r; })();
 
-    var chunks = F.chunkLines(blocks, 1200);
+    var chunks = F.chunkLines(blocks, 860);
     for (var c = 0; c < chunks.length; c++) {
       var header = "\uD83D\uDCD8 " + matchedDisplayLabel + " " + catLabel + " 도감 (" + items.length + "개)" + (chunks.length > 1 ? " " + (c + 1) + "/" + chunks.length : "");
       chat.reply(header + "\n\n" + chunks[c].join("\n"));
@@ -3505,16 +5185,30 @@ GoombaBot.provider = GoombaBot.provider || {};
   // ---- !인챈트 (도감은 등급 기준 - 시즌 개념 없음) ----
   GoombaBot.registerCommand("인챈트", {
     category: "인챈트", summary: "인챈트 검색 (등급/효과)", usage: ["!인챈트 강력한", "!인챈트 도감"],
-    detail: { title: F.emoji.enchant + " 인챈트 검색", examples: ["!인챈트 강력한", "!인챈트 도감", "!인챈트 도감 희귀"], features: ["!인챈트 도감으로 등급별 전체 목록(시즌 구분 없음)"] },
+    detail: {
+      title: F.emoji.enchant + " 인챈트 검색", examples: ["!인챈트 강력한", "!인챈트 도감", "!인챈트 도감 희귀"],
+      features: ["!인챈트 도감으로 등급별 전체 목록(시즌 구분 없음)", "관리자는 이름 뒤에 \"원본\"을 붙이면(예: !인챈트 침잠+ 원본) API 원본 필드를 그대로 볼 수 있습니다"]
+    },
     execute: function (chat) {
       var args = chat.args;
       if (String(args[0]) === "도감") { runFieldCatalogCommand(chat, P.getEnchants, "인챈트", F.emoji.enchant, args[1], ["grade", "rarity", "tier"], null); return; }
 
-      var keyword = args.join(" ").trim();
+      // ⚠️ 관리자 전용 - "!인챈트 [이름] 원본" 형태로 뒤에 "원본"을 붙이면 API가 실제로
+      // 주는 모든 필드를 그대로 보여준다. "효과"에 표시되는 필드(effects_html 등)가
+      // 실기기 표시(예: 강화 보너스 효과)와 다를 때, 원인이 우리 파싱 문제인지 API
+      // 데이터 자체에 없는 건지 실기기에서 직접 확인하기 위한 진단용.
+      var rawArgs = args.slice();
+      var rawDump = false;
+      if (rawArgs.length && String(rawArgs[rawArgs.length - 1]) === "원본" && GoombaBot.isAdmin(chat.author.name)) {
+        rawDump = true;
+        rawArgs = rawArgs.slice(0, rawArgs.length - 1);
+      }
+
+      var keyword = rawArgs.join(" ").trim();
       if (!keyword) { chat.reply(F.usageBlock(["!인챈트 강력한", "!인챈트 도감"])); return; }
 
       var all = P.getEnchants();
-      if (all.length === 0) { chat.reply(F.emoji.warn + " 인챈트 데이터를 가져오지 못했습니다. 운영진에게 !진단으로 확인을 요청해주세요."); return; }
+      if (all.length === 0) { chat.reply(F.emoji.warn + " 인챈트 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
 
       var exactMatches = findExactMatchesFast(all, keyword);
 
@@ -3551,9 +5245,45 @@ GoombaBot.provider = GoombaBot.provider || {};
         }
       }
 
+      // ⚠️ 2026-08-24 - API의 effects_html이 실제 게임 데이터보다 불완전한 경우가 확인돼서
+      // (예: "침잠+"가 연타 강화 +60을 누락) 사용자가 실기기로 직접 확인해준 값만 담은
+      // enchant-overrides.json으로 덮어쓴다. API가 나중에 스스로 값을 채워도 문제없도록
+      // "효과" 표시에만 쓰고, 원본 필드(!인챈트 [이름] 원본)에는 영향 없음.
+      var overrideEntry = ENCHANT_OVERRIDES[nameOf(item)];
+      if (overrideEntry && overrideEntry.effects && overrideEntry.effects.length) {
+        effectLines = [];
+        for (var oi = 0; oi < overrideEntry.effects.length; oi++) {
+          effectLines.push("• " + overrideEntry.effects[oi]);
+        }
+      }
+
+      // ⚠️ 2026-08-24 - "보너스 효과가 실기기랑 다르다" 제보 조사 결과, 마비노기 모바일
+      // 공식 가이드(mabinogimobile.nexon.com/Info/Guide/2958652) + 인벤 확인: 인챈트
+      // 스크롤의 "보너스 효과"는 이름별 고정값이 아니라 "0~2개가 확률적으로 붙고, 수치도
+      // 범위(예: 연타강화 17~22) 내에서 랜덤 결정"되는 구조. 즉 스크롤마다 실제로 다를 수
+      // 있어서 API의 random_bonus_data가 비어있어도 "데이터 누락"이 아니라 정상 - 이걸
+      // 고정값처럼 지어내서 보여주면 오히려 부정확해지므로, 필드 존재만 확인해서
+      // "왜 안 보이는지" 안내 문구만 붙인다(실제 랜덤 수치는 표시 안 함 - 지어낼 수 없음).
+      var bonusFieldCandidates = ["random_bonus_data", "bonus_effects", "randomBonus", "bonus_data", "bonusEffects"];
+      var hasBonusField = false;
+      for (var bfi = 0; bfi < bonusFieldCandidates.length; bfi++) {
+        if (item && Object.prototype.hasOwnProperty.call(item, bonusFieldCandidates[bfi])) { hasBonusField = true; break; }
+      }
+
       var lines = [(gradeIcon ? gradeIcon + " " : "") + nameOf(item) + (rawGrade ? " [" + rawGrade + "]" : "")];
       if (partLabel) lines.push("", "장착 부위", partLabel);
       if (effectLines.length) lines.push("", "효과", effectLines.join("\n"));
+      if (hasBonusField) lines.push("", "※ 보너스 효과는 스크롤마다 랜덤(0~2개, 수치도 범위 내 랜덤)으로 붙어서 고정값으로 안내하지 않습니다. 실제 보유한 스크롤의 정보로 확인해주세요.");
+
+      if (rawDump) {
+        lines.push("", "🔧 원본 필드(관리자 전용)");
+        for (var rawKey in item) {
+          if (Object.prototype.hasOwnProperty.call(item, rawKey)) {
+            lines.push(rawKey + ": " + JSON.stringify(item[rawKey]));
+          }
+        }
+      }
+
       chat.reply(SEARCH_ICON + " " + keyword + "\n\n" + lines.join("\n"));
     }
   });
@@ -3571,7 +5301,7 @@ GoombaBot.provider = GoombaBot.provider || {};
       if (!keyword) { chat.reply(F.usageBlock(["!아티팩트 이름", "!아티팩트 도감"])); return; }
 
       var all = P.getArtifacts();
-      if (all.length === 0) { chat.reply(F.emoji.warn + " 아티팩트 데이터를 가져오지 못했습니다. 운영진에게 !진단으로 확인을 요청해주세요."); return; }
+      if (all.length === 0) { chat.reply(F.emoji.warn + " 아티팩트 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
 
       var exactMatches = findExactMatchesFast(all, keyword);
 
@@ -3623,7 +5353,7 @@ GoombaBot.provider = GoombaBot.provider || {};
       if (!keyword) { chat.reply(F.usageBlock(["!칭호 이름", "!칭호 도감"])); return; }
 
       var all = P.getTitles();
-      if (all.length === 0) { chat.reply(F.emoji.warn + " 칭호 데이터를 가져오지 못했습니다. 운영진에게 !진단으로 확인을 요청해주세요."); return; }
+      if (all.length === 0) { chat.reply(F.emoji.warn + " 칭호 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
 
       var exactMatches = findExactMatchesFast(all, keyword);
 
@@ -3661,7 +5391,7 @@ GoombaBot.provider = GoombaBot.provider || {};
       if (!keyword) { chat.reply(F.usageBlock(["!아이템 아이템명", "!아이템 도감"])); return; }
 
       var all = P.getItems();
-      if (all.length === 0) { chat.reply(F.emoji.warn + " 아이템 데이터를 가져오지 못했습니다. 운영진에게 !진단으로 확인을 요청해주세요."); return; }
+      if (all.length === 0) { chat.reply(F.emoji.warn + " 아이템 정보를 못 불러왔어요. 잠시 뒤 다시 시도해 주세요."); return; }
 
       var exactMatches = findExactMatchesFast(all, keyword);
 
@@ -3698,7 +5428,9 @@ module.exports = { GoombaBot: GoombaBot };
 
 
 
-},{"../core/api.js":12,"../core/config.js":14,"../core/format.js":15,"../core/router.js":16}],12:[function(require,module,exports){
+
+
+},{"../core/api.js":15,"../core/config.js":17,"../core/format.js":18,"../core/router.js":19,"../data/enchant-overrides.json":25}],15:[function(require,module,exports){
 
 /**
  * core/api.js
@@ -4077,6 +5809,69 @@ GoombaBot.http = (function () {
     };
   }
 
+  // Catalog-only fallback. A 403 is never treated as a successful live response.
+  var catalogSnapshots = {"/runes":{"label":"룬","key":null,"count":1764,"fetchedAt":"2026-10-26T19:46:52.909Z","url":"https://raw.githubusercontent.com/schl410-hub/GoombaBot/main/data/catalog-snapshots/2026-10-27-0446/runes.json"},"/rune-words/catalog":{"label":"룬워드","key":"words","count":198,"fetchedAt":"2026-10-26T19:46:54.705Z","url":"https://raw.githubusercontent.com/schl410-hub/GoombaBot/main/data/catalog-snapshots/2026-10-27-0446/rune-words-catalog.json"},"/enchants":{"label":"인챈트","key":null,"count":80,"fetchedAt":"2026-10-26T19:46:55.974Z","url":"https://raw.githubusercontent.com/schl410-hub/GoombaBot/main/data/catalog-snapshots/2026-10-27-0446/enchants.json"},"/artifacts":{"label":"아티팩트","key":null,"count":36,"fetchedAt":"2026-10-26T19:46:57.008Z","url":"https://raw.githubusercontent.com/schl410-hub/GoombaBot/main/data/catalog-snapshots/2026-10-27-0446/artifacts.json"},"/titles/catalog":{"label":"칭호","key":"titles","count":280,"fetchedAt":"2026-10-26T19:46:58.635Z","url":"https://raw.githubusercontent.com/schl410-hub/GoombaBot/main/data/catalog-snapshots/2026-10-27-0446/titles-catalog.json"}};
+  var catalogStateKey = "catalog_sources_v1";
+  var catalogSources = null;
+  function sources() {
+    if (!catalogSources) catalogSources = GoombaBot.storage.readStale(catalogStateKey) || {};
+    return catalogSources;
+  }
+  function markCatalog(path) {
+    if (!catalogSnapshots.hasOwnProperty(path)) return;
+    GoombaBot._catalogLastPath = path;
+    GoombaBot._catalogUsed = GoombaBot._catalogUsed || {};
+    GoombaBot._catalogUsed[path] = true;
+  }
+  function saveSource(path, value) {
+    sources()[path] = value;
+    try { GoombaBot.storage.write(catalogStateKey, sources()); }
+    catch (storageError) { GoombaBot.log("도감 출처 저장 실패: " + storageError); }
+    markCatalog(path);
+  }
+  GoombaBot.catalogFallback = {
+    mark: markCatalog,
+    sources: sources,
+    notes: function () {
+      var notes = [], used = GoombaBot._catalogUsed || {}, all = sources();
+      for (var path in used) {
+        if (used.hasOwnProperty(path) && all[path] && all[path].source === "snapshot") {
+          notes.push("⚠ " + catalogSnapshots[path].label + ": 원본 403으로 GitHub 보관본 사용 (수집: " + all[path].fetchedAt + ")");
+        }
+      }
+      return notes;
+    }
+  };
+  var liveGetJson = getJson;
+  getJson = function (path, options) {
+    path = String(path);
+    var snapshot = catalogSnapshots.hasOwnProperty(path) ? catalogSnapshots[path] : null;
+    try {
+      var data = liveGetJson(path, options);
+      if (snapshot) saveSource(path, { source: "live", checkedAt: new Date().toISOString() });
+      return data;
+    } catch (liveError) {
+      if (!snapshot || !/HTTP 403\b/.test(String(liveError))) throw liveError;
+      try {
+        var envelope = JSON.parse(getRawText(snapshot.url, 20000));
+        var fetched = Date.parse(envelope.fetchedAt);
+        var age = Date.now() - fetched;
+        var rows = envelope.data;
+        if (snapshot.key) rows = rows && rows[snapshot.key];
+        if (envelope.path !== path || envelope.fetchedAt !== snapshot.fetchedAt ||
+            !isFinite(fetched) || age < -300000 || age > 7 * 24 * 60 * 60 * 1000 ||
+            Object.prototype.toString.call(rows) !== "[object Array]" || rows.length !== snapshot.count) {
+          throw new Error("보관본 경로/수집 시각/건수 검증 실패 또는 7일 유효기간 만료");
+        }
+        saveSource(path, { source: "snapshot", fetchedAt: envelope.fetchedAt, reason: "HTTP 403" });
+        GoombaBot.log("원본 403 - 도감 보관본 사용: " + path + " / " + envelope.fetchedAt);
+        return envelope.data;
+      } catch (snapshotError) {
+        throw new Error(String(liveError) + " / 보관본 조회도 실패: " + String(snapshotError));
+      }
+    }
+  };
+
   return { getJson: getJson, getJsonFromUrl: getJsonFromUrl, getRawText: getRawText, inspect: inspect, inspectBase64Wrapped: inspectBase64Wrapped, base64Decode: base64Decode, callCounts: callCounts };
 })();
 
@@ -4136,7 +5931,7 @@ GoombaBot.http.extractFieldWithKey = function (obj, candidateKeys) {
  */
 GoombaBot.http.fetchCached = function (cacheKey, ttlMs, path, preferredKey, fetchOptions) {
   var cached = GoombaBot.storage.read(cacheKey, ttlMs);
-  if (cached) return cached;
+  if (cached) { GoombaBot.catalogFallback.mark(String(path)); return cached; }
   try {
     var json = GoombaBot.http.getJson(path, fetchOptions || {});
     var arr = GoombaBot.http.toArray(json, preferredKey);
@@ -4156,10 +5951,13 @@ GoombaBot.http.fetchCached = function (cacheKey, ttlMs, path, preferredKey, fetc
 GoombaBot.http.memoize = function (fn, ttlMs) {
   var cache = null;
   var cachedAt = 0;
+  var catalogMemoPath = null;
   var wrapped = function () {
     var now = Date.now();
-    if (cache !== null && (now - cachedAt) < ttlMs) return cache;
+    if (cache !== null && (now - cachedAt) < ttlMs) { if (catalogMemoPath) GoombaBot.catalogFallback.mark(catalogMemoPath); return cache; }
+    GoombaBot._catalogLastPath = null;
     cache = fn();
+    catalogMemoPath = GoombaBot._catalogLastPath;
     cachedAt = now;
     return cache;
   };
@@ -4173,7 +5971,9 @@ GoombaBot.http.memoize = function (fn, ttlMs) {
 module.exports = { GoombaBot: GoombaBot };
 
 
-},{"./cache.js":13,"./config.js":14}],13:[function(require,module,exports){
+
+
+},{"./cache.js":16,"./config.js":17}],16:[function(require,module,exports){
 
 /**
  * core/cache.js
@@ -4227,7 +6027,9 @@ GoombaBot.storage = (function () {
 module.exports = { GoombaBot: GoombaBot };
 
 
-},{"./config.js":14}],14:[function(require,module,exports){
+
+
+},{"./config.js":17}],17:[function(require,module,exports){
 
 /**
  * core/config.js
@@ -4248,7 +6050,7 @@ var GoombaBotConfig = {
 
   // ⚠️ 매 빌드마다 Claude가 이 값을 새로 바꾼다 - "!버전"으로 확인해서, 실제
   // GitHub에 올라간 코드가 지금 이야기 중인 최신 코드가 맞는지 확실히 구분하기 위함.
-  buildVersion: "2026-07-27-32",
+  buildVersion: "2026-12-30-s3-v1",
 
   // ⚠️ 사용자가 확인한 API들이 전부 "/d/api/v1/..." 형태라, 이전 프로젝트에서 확인된
   // mabimobi.life와 같은 사이트로 보고 이 베이스 URL을 사용합니다. 다르다면 이 값만 고치면
@@ -4268,6 +6070,11 @@ var GoombaBotConfig = {
     titles: "/titles/catalog",
     items: "/items",
     marketPrices: "/market/prices", // 이전 프로젝트에서 실제 확인된 시세 엔드포인트 재사용
+    // ⚠️ 신규(2026-08-23) - /market/prices에는 평균가/최고가 필드가 아예 없다는 게
+    // 공식 문서(open.mabimobi.life/docs)로 확인됨. 대신 이 history 엔드포인트가
+    // kind_id 기준 캔들(OHLC) 배열을 주므로, 여기서 high/low/close를 모아 최근 N일
+    // 최저~최고가/평균가를 직접 계산한다("!시세 [정확한 아이템명]" 상세화면 전용).
+    marketPriceHistory: "/market/prices/history",
     notices: "/notices",
     maintenanceStatus: "/maintenance-status",
     mainArticles: "/main/articles",
@@ -4284,7 +6091,7 @@ var GoombaBotConfig = {
   cacheTtlMs: {
     default: 30 * 60 * 1000, // 30분 - 대부분의 도감류 데이터
     notice: 10 * 60 * 1000, // 10분
-    market: 15 * 60 * 1000 // 15분(기존 30분 - 새 품목 반영이 너무 느리다는 요청으로 단축)
+    market: 2 * 60 * 1000 // 2분(30분→15분→5분→2분으로 재단축 - "게임상이랑 차이 있다" 재신고로 추가 단축)
   },
 
   // ⚠️ 메신저봇R(API2)은 고유 ID가 아니라 표시 닉네임 문자열로만 사람을 구분합니다.
@@ -4325,7 +6132,9 @@ module.exports = {
 };
 
 
-},{}],15:[function(require,module,exports){
+
+
+},{}],18:[function(require,module,exports){
 
 /**
  * core/format.js
@@ -4952,7 +6761,9 @@ GoombaBot.isAdmin = function (senderName) {
 module.exports = { GoombaBot: GoombaBot };
 
 
-},{"./config.js":14}],16:[function(require,module,exports){
+
+
+},{"./config.js":17}],19:[function(require,module,exports){
 
 /**
  * core/router.js
@@ -5022,8 +6833,11 @@ GoombaBot.dispatchCommand = function (chat) {
       }
     }
     var suggestions = GoombaBot.search.suggest(Object.keys(GoombaBot.commands), chat.command, 3);
-    if (suggestions.length === 0) return;
-    var lines = [GoombaBot.format.emoji.error + " 존재하지 않는 명령어입니다.", "", "혹시 아래 명령어를 찾으셨나요?"];
+    if (suggestions.length === 0) {
+      chat.reply(GoombaBot.format.emoji.error + " 그런 명령어는 없어요 🙈\n!도움 치면 전체 목록 나와요");
+      return;
+    }
+    var lines = [GoombaBot.format.emoji.error + " 그런 명령어는 없어요 🙈", "", "혹시 이거 찾으셨나요?"];
     for (var i = 0; i < suggestions.length; i++) lines.push("!" + suggestions[i]);
     chat.reply(lines.join("\n"));
     return;
@@ -5034,7 +6848,7 @@ GoombaBot.dispatchCommand = function (chat) {
   if (chat.command !== "굼바봇" && !GoombaBot.isBotEnabled()) return;
 
   if (handler.adminOnly && !GoombaBot.isAdmin(chat.author.name)) {
-    chat.reply("\uD83C\uDF44 굼바봇 경고!\n이 기능은 굼바 관리자만 사용할 수 있습니다.");
+    chat.reply("관리자만 쓸 수 있는 명령어예요");
     return;
   }
 
@@ -5045,9 +6859,9 @@ GoombaBot.dispatchCommand = function (chat) {
     try {
       if (GoombaBot.isAdmin(chat.author.name)) {
         var detail = (executeError && executeError.stack) ? String(executeError.stack) : String(executeError && executeError.message ? executeError.message : executeError);
-        chat.reply(GoombaBot.format.emoji.warn + " 명령어 처리 중 오류가 발생했습니다.\n\n[관리자에게만 보임]\n" + detail);
+        chat.reply(GoombaBot.format.emoji.warn + " 처리하다가 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.\n\n[관리자용]\n" + detail);
       } else {
-        chat.reply(GoombaBot.format.emoji.warn + " 명령어 처리 중 오류가 발생했습니다.");
+        chat.reply(GoombaBot.format.emoji.warn + " 처리하다가 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.");
       }
     } catch (replyError) {}
   }
@@ -5058,9 +6872,11 @@ GoombaBot.dispatchCommand = function (chat) {
   var F = GoombaBot.format;
   var CATEGORY_EMOJI = {
     "기본": "⭐", "정보": F.emoji.rune, "인챈트": F.emoji.enchant, "아티팩트": F.emoji.artifact,
-    "거래소": F.emoji.market, "던전": "\uD83D\uDD73", "공지": F.emoji.notice, "관리자": F.emoji.admin
+    "거래소": F.emoji.market, "던전": "\uD83D\uDD73", "공지": F.emoji.notice, "관리자": F.emoji.admin,
+    // 추가된 카테고리(보스/채집) - 기존 카테고리 줄은 그대로 두고 아래에만 추가함
+    "보스": "\uD83D\uDC09", "채집": "\uD83C\uDF3F"
   };
-  var CATEGORY_ORDER = ["기본", "정보", "인챈트", "아티팩트", "거래소", "던전", "공지", "관리자"];
+  var CATEGORY_ORDER = ["기본", "정보", "인챈트", "아티팩트", "거래소", "던전", "공지", "관리자", "보스", "채집"];
 
   function buildHelpBlocks(admin) {
     var grouped = {};
@@ -5105,7 +6921,7 @@ GoombaBot.dispatchCommand = function (chat) {
     if (target) {
       var targetHandler = GoombaBot.commands[String(target).replace(/^!/, "")];
       if (!targetHandler || !targetHandler.detail) {
-        chat.reply(F.emoji.warn + ' "' + target + '"에 대한 상세 도움말이 없습니다. !도움으로 전체 목록을 확인해보세요.');
+        chat.reply(F.emoji.warn + ' "' + target + '" 도움말은 아직 없어요. !도움 치면 전체 목록 나와요');
         return;
       }
       var d = targetHandler.detail;
@@ -5119,31 +6935,62 @@ GoombaBot.dispatchCommand = function (chat) {
       return;
     }
 
-    var lines = [
-      "\uD83D\uDCD6 굼바봇 명령어", "",
-      "\uD83D\uDCDA 정보",
-      "!룬 (이름)", "예) !룬 태초", "",
-      "!룬 도감", "",
-      "!룬워드 (이름)", "예) !룬워드 무지개의 끝", "",
-      "!룬워드 도감", "!룬워드 도감 시즌2", "",
-      "!칭호 (이름)", "예) !칭호 백기사", "",
-      "!칭호 도감", "",
-      "!아이템 (이름)", "예) !아이템 철광석", "",
-      "!아이템 도감", "",
-      "!인챈트 (이름)", "예) !인챈트 해연", "",
-      "⚔️ 직업 정보",
-      "!직업명", "예) !기사", "",
-      "!직업명 룬티어", "예) !기사 룬티어", "",
-      "!직업명 개조", "예) !기사 개조", "",
-      "!직업명 세공", "예) !기사 세공", "",
-      "!직업명 스탯", "!직업명 펫", "!직업명 사이클", "(데이터 추가 시 자동 지원)", "",
-      "\uD83D\uDD0E 검색",
-      "!개조 (번호)", "예) !개조 135", "",
-      "!세공 (태그)", "예) !세공 강타", "",
-      "\uD83D\uDCD6 기타",
-      "!도움"
+    var helpBlocks = [
+      [
+        "\uD83D\uDCDA 정보",
+        "!룬 (이름) — 룬 검색 · 예) !룬 화염 · !룬 죽음",
+        "!룬 고대 (이름) · !룬 원형 (이름) · !룬 신규 · 예) !룬 고대 유령 용",
+        "!룬 도감 — 시즌별 전체 목록",
+        "!룬워드 (이름) · !룬워드 도감",
+        "!칭호 (이름) · !칭호 도감",
+        "!아이템 (이름) · !아이템 도감",
+        "!인챈트 (이름) · !인챈트 도감",
+        "!아티팩트 (이름) · !아티팩트 도감",
+        "",
+        "\u2694\uFE0F 직업 정보",
+        "!직업명 — 추천 룬·세팅 요약 · 예) !전사 · !기사",
+        "!직업명 룬 · 개조 · 세공 · 스탯 · 펫 · 사이클 · 아티팩트",
+        "예) !전사 룬 · !기사 개조"
+      ],
+      [
+        "\uD83D\uDD25 마도저항",
+        "!마저 (저항) · 예) !마저 4960",
+        "!마저 목표 (현재) (목표)",
+        "!마저 전체 (저항) · !마저 비교 (A) (B)",
+        "",
+        "\uD83E\uDDEE 배율 계산기 (실험적)",
+        "!배율 (직업) (스탯) (룬...)",
+        "예) !배율 검술 연7061 강3806 치9236 추2888 스3332 타오르는영광",
+        "!배율가이드 · !배율입력정보",
+        "",
+        "\uD83D\uDD73 던전",
+        "!어구 · !어구 알림 30분뒤 · !검구",
+        "",
+        "\uD83D\uDD0E 검색",
+        "!개조 (번호) · !세공 (태그) · 예) !개조 246 · !세공 강타",
+        "",
+        "\uD83D\uDCB0 거래소 · !시세 (이름) · 예) !시세 마력석",
+        "\uD83D\uDCE2 공지 · !공지 · !점검 · !이벤트 · !패치"
+      ],
+      [
+        "\uD83D\uDCDC 생활 스크롤",
+        "!스크롤 (스킬) · 예) !스크롤 대장",
+        "!스크롤 경험치 (현재),(목표) (스킬) · 예) !스크롤 경험치 24,26 목공",
+        "!스크롤 재료 (이름) · 예) !스크롤 재료 가죽",
+        "",
+        "\uD83D\uDC09 보스 공략",
+        "!보스 · !어비스 · !레이드",
+        "",
+        "\uD83C\uDF3F 채집",
+        "!채집 · !채집 (재료명) · 예) !채집 나무류 · !채집 통나무",
+        "",
+        "\uD83D\uDCD6 기타",
+        "!도움 · !버전"
+      ]
     ];
-    chat.reply(lines.join("\n"));
+    for (var hb = 0; hb < helpBlocks.length; hb++) {
+      chat.reply("\uD83D\uDCD6 굼바봇 명령어 (" + (hb + 1) + "/" + helpBlocks.length + ")\n" + helpBlocks[hb].join("\n"));
+    }
   }
 
   GoombaBot.registerCommand("도움", {
@@ -5161,7 +7008,793 @@ GoombaBot.dispatchCommand = function (chat) {
 module.exports = { GoombaBot: GoombaBot };
 
 
-},{"./cache.js":13,"./config.js":14,"./format.js":15}],17:[function(require,module,exports){
+
+
+},{"./cache.js":16,"./config.js":17,"./format.js":18}],20:[function(require,module,exports){
+module.exports={
+  "name": "허상의 정박지",
+  "aliases": ["상어", "허상", "정복지", "정박지", "허상의정복지"],
+  "category": "abyss",
+  "categoryLabel": "어비스",
+  "icon": "⚓",
+  "subtitle": "『탐색·초보 기갱용』 초간단 공략",
+  "intro": [
+    "모든 몬스터 공통! 냥탄은 아끼지 맙시다!",
+    "→ 브레이크 게이지가 뜨면 냥탄을 하나씩 던져주세요!"
+  ],
+  "sections": [
+    {
+      "numLabel": "①",
+      "icon": "🎵",
+      "title": "1번 방",
+      "lines": [
+        "① 오른쪽 음유 석상부터 부수기!",
+        "② 부쉈으면 12시 또는 7시 방향으로 이동! (전사라면 7시 방향 추천)",
+        "③ 파티원이 함께 이동해서 몹을 몰아 잡아요!"
+      ],
+      "warning": "원거리 몬스터는 혼자 가면 안 따라와요! 파티원 4명 모두 같이 이동!"
+    },
+    {
+      "numLabel": "②",
+      "icon": "🚪",
+      "title": "2번 방",
+      "lines": [
+        "① 파티원 4명 모두 동시에 입장!",
+        "② 입장하면서 냥탄 하나씩 던져주기!",
+        "③ 브레이크 스킬이 열리면 파티원 모두 몹한테 붙어서 브레이크 스킬 사용!"
+      ]
+    },
+    {
+      "numLabel": "③",
+      "icon": "🏴‍☠️",
+      "title": "3번 방 - 보스",
+      "lines": [
+        "① 그냥 보스를 계속 때리세요!",
+        "② 보스가 어떤 스킬을 써도 일단 무시하고 공격!"
+      ]
+    },
+    {
+      "numLabel": "④",
+      "icon": "👻",
+      "title": "\"추락의 뱃고동\"이 나온다면?",
+      "lines": [
+        "가운데에 큰 유령선 등장!",
+        "",
+        "① 4명 모두 모서리 대포로 이동!",
+        "② 유령선을 향해 대포 발사!"
+      ],
+      "warning": "배에 부딪히면 죽을 수 있습니다."
+    }
+  ],
+  "core": {
+    "icon": "⭐",
+    "title": "이것만 기억하세요!",
+    "lines": [
+      "1번 방: 4명 같이 이동!",
+      "→ 2번 방: 4명 같이 입장 + 몹한테 붙기!",
+      "→ 3번 방: 보스 공격!",
+      "→ 유령선: 대포 쏘기!"
+    ]
+  },
+  "footer": [
+    "이 만화는 8월 22일 카톡 음유시인 방에서 검수 후 제작한 공략 만화입니다.",
+    "더 좋은 공략이나 수정할 부분이 있다면 편하게 올려주세요! 함께 더 좋은 공략을 만들어봐요!"
+  ],
+  "source": "사용자 제공 인포그래픽(허상의 정박지 - 탐색·초보 기갱용 초간단 공략, 2026-08-22 카톡 음유시인방 검수)"
+}
+
+},{}],21:[function(require,module,exports){
+module.exports={
+  "name": "광기의 동굴",
+  "aliases": ["동굴", "광기", "광기의동굴"],
+  "category": "abyss",
+  "categoryLabel": "어비스",
+  "icon": "🕳️",
+  "pending": true,
+  "source": "사용자 요청으로 공식명+별칭 체계만 우선 등록됨 - 공략 자료(인포그래픽 등) 미제공, 임의 데이터 생성 안 함"
+}
+
+},{}],22:[function(require,module,exports){
+module.exports={
+  "name": "흩어진 물길",
+  "aliases": ["물길", "흩어진물길"],
+  "category": "abyss",
+  "categoryLabel": "어비스",
+  "icon": "🌊",
+  "pending": true,
+  "source": "사용자 요청으로 공식명+별칭 체계만 우선 등록됨 - 공략 자료(인포그래픽 등) 미제공, 임의 데이터 생성 안 함"
+}
+
+},{}],23:[function(require,module,exports){
+module.exports={
+  "name": "카브락",
+  "category": "raid",
+  "categoryLabel": "레이드",
+  "icon": "🐉",
+  "subtitle": "어려움 핵심 패턴 공략",
+  "sections": [
+    {
+      "numLabel": "①",
+      "icon": "🌀",
+      "title": "패시브 · 침식의 모래",
+      "lines": [
+        "모래 피격 횟수 누적 관리",
+        "",
+        "• 최대 3회까지 허용",
+        "• 4번째 피격 → 석화"
+      ],
+      "warning": "모래 피격 횟수를 반드시 관리하세요."
+    },
+    {
+      "numLabel": "②",
+      "icon": "💫",
+      "title": "휩쓸기 / 꼬리치기",
+      "lines": [
+        "입문보다 공격 범위가 넓습니다.",
+        "",
+        "💡 빨간 장판을 빠르게 벗어나고",
+        "외곽으로 유도하세요."
+      ]
+    },
+    {
+      "numLabel": "③",
+      "icon": "😱",
+      "title": "혼돈의 부름",
+      "lines": [
+        "👥 2명 이상 붙어 있어야 합니다."
+      ],
+      "warning": "혼자 떨어지면 공포 걸림."
+    },
+    {
+      "numLabel": "④",
+      "icon": "☄️",
+      "title": "공습",
+      "lines": [
+        "💥 2~3명이 함께 맞아 피해 분산"
+      ],
+      "warning": "혼자 맞으면 즉사급 피해."
+    },
+    {
+      "numLabel": "⑤",
+      "icon": "🗡️",
+      "title": "대지가르기",
+      "lines": [
+        "중앙의 빨간 원을 피하고",
+        "바깥쪽 안전 구역으로 이동."
+      ],
+      "warning": "후반부 연속 사용 주의."
+    },
+    {
+      "numLabel": "⑥",
+      "icon": "🪨",
+      "title": "모래지옥",
+      "lines": [
+        "🪨 맵 전체에 돌기둥 생성",
+        "",
+        "• 돌기둥 사이 안전지대로 이동",
+        "• 돌기둥은 파괴되지 않음",
+        "• 이동 경로를 제한하므로 위치 기억"
+      ]
+    }
+  ],
+  "core": {
+    "icon": "⭐",
+    "title": "공통 핵심",
+    "lines": [
+      "모래 피격 횟수 관리",
+      "→ 장판 외곽 유도",
+      "→ 2인 이상 패턴 대응",
+      "→ 돌기둥 위치 기억",
+      "→ 파티원 역할 분담"
+    ]
+  },
+  "source": "사용자 제공 인포그래픽(카브락 레이드 어려움 핵심 패턴 공략, 메이븐·초코뱁빠)"
+}
+
+},{}],24:[function(require,module,exports){
+module.exports=[
+  {
+    "class": "검술사",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "조화"
+        ],
+        "reason": "치명·추가타·무방비·공격력·범용피해 중심. 분쇄는 어비스/브레이크 콘텐츠에서 우선 고려",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "대검전사",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "강타"
+        ],
+        "reason": "브레이크·강타 중심 딜. 분쇄는 어비스/브레이크 콘텐츠에서 우선 고려",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "기사",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "조화"
+        ],
+        "reason": "브레이크 서브딜러 범용딜. 분쇄는 어비스/브레이크 콘텐츠에서 우선 고려",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "전사",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "평딜 세팅",
+        "type": "general",
+        "artifacts": [
+          "기교",
+          "강인함",
+          "강타",
+          "분쇄"
+        ],
+        "reason": "상시 딜 위주 세팅. 5번째 자리는 원문에 '+@'로 표기 - 2026-08-27 사용자가 다시 보내준 전체 인포그래픽에 후보 목록(강타/마력/순수/조화/은의기사)이 명시돼있어 추가함, 상황별 택1로 남겨둠(임의로 확정 안 함)",
+        "source": [
+          "전사 V1 가이드(2026-08-14, 상댕)"
+        ]
+      },
+      {
+        "name": "변신 세팅",
+        "type": "transformation",
+        "artifacts": [
+          "유성우",
+          "연사",
+          "분노",
+          "가호"
+        ],
+        "reason": "팔라딘 변신 극딜용. 5번째 자리는 원문에 '조화 or 은의 기사'로 택1 표기돼 있어 상황별 선택으로 남겨둠",
+        "source": [
+          "전사 V1 가이드(2026-08-14, 상댕)"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-24",
+    "source": [
+      "전사 V1 가이드(2026-08-14, 상댕)"
+    ]
+  },
+  {
+    "class": "도적",
+    "status": "unverified",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "연타"
+        ],
+        "reason": "추가타·연타 중심(8/13 스킬 상향, 아티팩트 자체 변화는 미확인). 분쇄는 어비스/브레이크 콘텐츠에서 우선 고려",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "듀얼블레이드",
+    "status": "unverified",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "순수",
+          "조화",
+          "연타"
+        ],
+        "reason": "지속딜 중심, 확정 어려움",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "격투가",
+    "status": "unverified",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "연타"
+        ],
+        "reason": "치명·추가타·연타 중심. 분쇄는 어비스/브레이크 콘텐츠에서 우선 고려",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "궁수",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "연타"
+        ],
+        "reason": "치명·추가타·공격력·연타 중심. 분쇄는 어비스/브레이크 콘텐츠에서 우선 고려",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "석궁사수",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "연타"
+        ],
+        "reason": "탄약·연타 다수딜. 어비스=분쇄, 힐러 동반=순수 고려",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "장궁병",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "조화"
+        ],
+        "reason": "범용 딜. 분쇄는 어비스/브레이크 콘텐츠에서 우선 고려",
+        "source": [
+          "role-based inference"
+        ]
+      },
+      {
+        "name": "변신·누킹",
+        "type": "transformation",
+        "artifacts": [
+          "유성우",
+          "연사",
+          "분노",
+          "가호",
+          "조화"
+        ],
+        "reason": "궁극기 비중이 낮은 편이라 변신 아티팩트를 딜사이클에 넣기 유리",
+        "source": [
+          "namu.wiki 장궁병 문서"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "namu.wiki",
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "마법사",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "조화"
+        ],
+        "reason": "범용딜(지혜=캐스팅 보완 시 대체 가능)",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "화염술사",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "강타"
+        ],
+        "reason": "변신을 사용하지 않는 세팅이라 상시 강화형 위주. 분쇄는 어비스/브레이크 콘텐츠에서 우선 고려",
+        "source": [
+          "vortexgaming.io 화염술사 가이드"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "vortexgaming.io"
+    ]
+  },
+  {
+    "class": "빙결술사",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "조화"
+        ],
+        "reason": "원소는 필수 아님, 속성 트리거 확보 시 상황부 고려",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "전격술사",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "연타"
+        ],
+        "reason": "예열형 딜, 원소·연타 시너지 고려",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "암흑술사",
+    "status": "unverified",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "연타"
+        ],
+        "reason": "치명·추가타·연타 중심(8/13 궁극기·신규스킬 조정 예고, 재검증 필요)",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "사제",
+    "status": "unverified",
+    "builds": [
+      {
+        "name": "딜 기여형",
+        "type": "dps_support",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "순수",
+          "분쇄",
+          "조화"
+        ],
+        "reason": "개인딜+파티딜 기여를 함께 고려",
+        "source": [
+          "role-based inference"
+        ]
+      },
+      {
+        "name": "지원·생존형",
+        "type": "support",
+        "artifacts": [],
+        "reason": "구체적인 지원·생존형 아티팩트 조합은 확인된 자료가 없어 비워둠(임의 생성 안 함)",
+        "source": []
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "힐러",
+    "status": "unverified",
+    "builds": [
+      {
+        "name": "딜 기여형",
+        "type": "dps_support",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "순수",
+          "연타",
+          "분쇄"
+        ],
+        "reason": "개인딜보단 파티 기여용 딜 보조. 8/13 궁극기 조정 이후 재검증 필요",
+        "source": [
+          "role-based inference"
+        ]
+      },
+      {
+        "name": "지원·생존형",
+        "type": "support",
+        "artifacts": [],
+        "reason": "구체적인 지원·생존형 아티팩트 조합은 확인된 자료가 없어 비워둠(임의 생성 안 함)",
+        "source": []
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "수도사",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "연타"
+        ],
+        "reason": "치명·추가타·연타 중심. 분쇄는 어비스/브레이크 콘텐츠에서 우선 고려",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "음유시인",
+    "status": "unverified",
+    "builds": [
+      {
+        "name": "딜 기여형",
+        "type": "dps_support",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "순수",
+          "분쇄",
+          "조화"
+        ],
+        "reason": "지원+범용딜, 운용따라 차이 있음",
+        "source": [
+          "role-based inference"
+        ]
+      },
+      {
+        "name": "지원·생존형",
+        "type": "support",
+        "artifacts": [],
+        "reason": "구체적인 지원·생존형 아티팩트 조합은 확인된 자료가 없어 비워둠(임의 생성 안 함)",
+        "source": []
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "악사",
+    "status": "recommended",
+    "builds": [
+      {
+        "name": "변신 딜",
+        "type": "transformation",
+        "artifacts": [
+          "유성우",
+          "연사",
+          "분노",
+          "가호",
+          "조화"
+        ],
+        "reason": "팔라딘 변신 시 빛의 화살(유성우 6발+연사 2발)과 화살당 공증 중첩(분노), 해방 시 피증(가호)으로 순간 극딜 - 다만 여러 출처에서 \"유성우+연사 조합 자체는 지속딜 대비 데미지가 높지 않다\"는 평가도 있어 참고만",
+        "source": [
+          "arca.live/b/mabimobile/159662893"
+        ]
+      },
+      {
+        "name": "딜증 / 상시 딜",
+        "type": "general",
+        "artifacts": [
+          "영웅",
+          "강인함",
+          "기교",
+          "강타",
+          "연타"
+        ],
+        "reason": "상시 공격력·치명타·추가타·강타·연타 기반 딜 증가",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "arca.live/b/mabimobile/159662893",
+      "role-based inference"
+    ]
+  },
+  {
+    "class": "댄서",
+    "status": "unverified",
+    "builds": [
+      {
+        "name": "일반 딜",
+        "type": "general",
+        "artifacts": [
+          "강인함",
+          "기교",
+          "분쇄",
+          "순수",
+          "연타"
+        ],
+        "reason": "치명·추가타·연타 중심(8/13 상향, 아티팩트 자체 변화는 미확인)",
+        "source": [
+          "role-based inference"
+        ]
+      }
+    ],
+    "updatedAt": "2026-08-21",
+    "source": [
+      "role-based inference"
+    ]
+  }
+]
+
+},{}],25:[function(require,module,exports){
+module.exports={
+  "_note": "API(effects_html)가 실제 게임 데이터보다 불완전한 인챈트만 여기 등록. 사용자가 실기기 스크린샷으로 직접 확인해준 값만 넣는다(추측 절대 금지) - 보너스 효과(증폭으로 랜덤하게 붙는 부분)는 여기 안 넣는다(스크롤마다 달라서 고정값으로 안내할 수 없음, !인챈트가 이미 별도 안내문구로 처리함). API가 나중에 스스로 값을 채우면 이 파일 값이 오래된 걸로 남을 수 있으니, 실기기에서 다시 확인되면 갱신할 것.",
+  "침잠+": {
+    "effects": ["공격력 +1.90%", "추가타 +60", "연타 강화 +60"]
+  }
+}
+
+},{}],26:[function(require,module,exports){
 module.exports={
   "기사": [
     "강타",
@@ -5283,7 +7916,154 @@ module.exports={
     "보조"
   ]
 }
-},{}],18:[function(require,module,exports){
+
+},{}],27:[function(require,module,exports){
+module.exports={
+  "batchSize": 10,
+  "note": "표시된 필요 수량은 데코 상자를 10회 제작 기준으로 화면에 표시된 값을 그대로 옮긴 것입니다(스크린샷의 \"10회\" 설정 기준). 1회 제작 시 필요량은 표시 수량 ÷ 10 입니다.",
+  "categories": [
+    {
+      "category": "나무류",
+      "boxes": [
+        {
+          "box": "독특한 옷장(컬러A) 데코 상자",
+          "material": "통나무",
+          "qtyPer10": 450,
+          "confidence": "confirmed"
+        },
+        {
+          "box": "깔끔한 2층 침대(컬러A) 데코 상자",
+          "material": "상급 원목",
+          "qtyPer10": 500,
+          "confidence": "confirmed"
+        },
+        {
+          "box": "수려한 화이트 스톤 바닥 데코 상자",
+          "material": null,
+          "materialHint": "갈색 덩어리 아이콘 - \"상급 목재\" 계열로 추정되나 이미지가 흐려 정확한 이름 확인 필요",
+          "qtyPer10": 900,
+          "confidence": "확인 필요"
+        },
+        {
+          "box": "훌륭한 식탁(컬러A) 데코 상자",
+          "material": "단단한 통나무",
+          "qtyPer10": 40,
+          "confidence": "confirmed"
+        }
+      ]
+    },
+    {
+      "category": "광석류",
+      "boxes": [
+        {
+          "box": "깔끔한 벽난로(컬러A) 데코 상자",
+          "material": "돌조각",
+          "qtyPer10": 400,
+          "confidence": "confirmed"
+        },
+        {
+          "box": "재료 전송기 데코 상자",
+          "material": "돌가루",
+          "qtyPer10": 600,
+          "confidence": "confirmed"
+        },
+        {
+          "box": "귀환 신호기 데코 상자",
+          "material": "돌조각",
+          "qtyPer10": 900,
+          "confidence": "confirmed"
+        },
+        {
+          "box": "정교한 오르골 데코 상자",
+          "material": "백돌조각",
+          "qtyPer10": 290,
+          "confidence": "medium"
+        }
+      ]
+    },
+    {
+      "category": "기타",
+      "boxes": [
+        {
+          "box": "편안한 수납장(컬러A) 데코 상자",
+          "material": null,
+          "materialHint": "갈색 덩어리 아이콘 - 글자가 \"육포\"처럼 보이나 재료명으로는 어색해 확인 필요",
+          "qtyPer10": 600,
+          "confidence": "확인 필요"
+        },
+        {
+          "box": "뛰어난 수공예 파티션(컬러A) 데코 상자",
+          "material": null,
+          "materialHint": "황금빛 볏짚/밀 다발 아이콘 - \"~줄기\" 계열로 추정되나 정확한 이름 확인 필요",
+          "qtyPer10": 300,
+          "confidence": "확인 필요"
+        },
+        {
+          "box": "색다른 찻잎 포대(패턴A) 데코 상자",
+          "material": "삼잎",
+          "qtyPer10": 260,
+          "confidence": "confirmed"
+        },
+        {
+          "box": "고상한 갈대 빗자루(타입A) 데코 상자",
+          "material": "나뭇가지",
+          "qtyPer10": 90,
+          "confidence": "confirmed",
+          "tip": "캠프파이어 키트보다는 조금 더 많은 나뭇가지 채집 가능 - 헤이즐넛이나 위험 거미줄에서 채집 시도"
+        },
+        {
+          "box": "아늑한 목재 목조(컬러A) 데코 상자",
+          "material": "물이 든 병",
+          "qtyPer10": 400,
+          "confidence": "medium"
+        },
+        {
+          "box": "고상한 꽃잎 세숫대야 데코 상자",
+          "material": "생꽃잎",
+          "qtyPer10": 100,
+          "confidence": "confirmed"
+        },
+        {
+          "box": "우아한 향로(컬러C) 데코 상자",
+          "material": "라벤더 꽃",
+          "qtyPer10": 100,
+          "confidence": "confirmed"
+        },
+        {
+          "box": "수수한 거미줄(타입D) 데코 상자",
+          "material": "거미줄",
+          "qtyPer10": 100,
+          "confidence": "confirmed",
+          "tip": "거미줄 200개(화면 하단에 표시된 참고 문구 - 정확한 맥락 확인 필요)"
+        },
+        {
+          "box": "우아한 허브 건조대(타입A) 데코 상자",
+          "material": "허브",
+          "qtyPer10": 100,
+          "confidence": "confirmed"
+        }
+      ]
+    }
+  ],
+  "woodGatheringInfo": {
+    "note": "나무류 섹션 옆 \"추가 정보\" 패널 내용(이미지 원문)",
+    "entries": [
+      {
+        "material": "부드러운 등나무",
+        "source": "침엽수에서 채집",
+        "sourceTreesRaw": "붉은나무, 확인 필요(이미지가 흐려 두 번째 나무 이름 불명확 - \"감옷나무\"로 보이나 미확정)",
+        "extra": "부드러운 등나무는 데코 제작대 루트가 따로 없음 - 부드러운 목재를 찾아서 부드러운 통나무 30개 정도 채집하는 방식으로 보임(문구 일부 불확실)"
+      },
+      {
+        "material": "단단한 통나무",
+        "source": "활엽수에서 채집",
+        "sourceTreesRaw": "확인 필요(이미지가 흐려 \"활엽수 = 침엽수, ○○나무 제외 전부\"에서 제외 대상 나무 이름 불명확 - \"벼락나무\" 또는 \"벚나무\"로 추정)"
+      }
+    ]
+  }
+}
+
+},{}],28:[function(require,module,exports){
 module.exports={
   "화법": "화염술사",
   "불법": "화염술사",
@@ -5297,37 +8077,130 @@ module.exports={
   "음유": "음유시인",
   "암흑": "암흑술사",
   "법사": "마법사",
-  "검술": "검술사"
+  "검술": "검술사",
+  "검방": "전사",
+  "검방전사": "전사"
 }
-},{}],19:[function(require,module,exports){
+
+},{}],29:[function(require,module,exports){
 module.exports={
   "화염술사": [
-    "A: 421 31115 / 3단계 진입 시 113 15 123 5113 13 / 1415 125 1115",
-    "B: 113 15 123 5113 13 / 3단계 진입 시 사이클",
-    "C: 1415 125 115",
-    "D: 6 313 24 31 113 15 평 13",
-    "평상시 ABCBC~ 식 반복, 궁 사용 시 DCBC~ 식 반복"
+    "⚠️ 2026-08-24 사용자 확인(시즌2 세팅가이드 이미지 자료): 시즌2 폭격·청염·분출(개조 136) 세팅 기준 '청폭분 사이클' A/B/C/D로 확정 - 이전(2026-08-21)에 mabilife.com 근거로 '운용형(고정 사이클 없음)'으로 정정했던 내용을 이번 자료 확인 후 다시 교체",
+    "A: 421 31115 / 3단계 진입 후 113 15 123 5113 13 / 1415 125 1115",
+    "B: 113 15 123 5113 13 / 3단계 진입",
+    "C: 1415 125 115 / 3단계 진입",
+    "D: 6 313 24 31 113 15 평13",
+    "운용: 평상시 A→B→C→B→C… 반복, 궁극기 사용 시 D→C→B→C… 반복"
   ],
   "힐러": [
     "기본: 51433 433 (반복)",
-    "5스, 4스는 콜 돌아올 때마다 3스 쓰기 전에 사용"
+    "5스, 4스는 콜 돌아올 때마다 3스 쓰기 전에 사용",
+    "⚠️ 시즌2 재검증 필요 (위 사이클은 이전 세션에 확보된 자료 기준, 시즌2 최신 확인 안 됨)"
   ],
   "악사": [
-    "기본(조순매 기준): 331435 → 1425 (반복)",
-    "무드 많이 찼을 때: 435 → 1425",
-    "상황에 따라: 335 → 1425"
+    "※ 공통 핵심: 4스 전에 무드를 넘기는 것이 중요",
+    "[조속종]\n오프닝\n331435\n반복\n14353(5평)1435",
+    "[조순매 - 월식]\n3평1425\n이후\n14351425 반복",
+    "[조순매 - 일식]\n평1평2435\n이후\n14251435 반복",
+    "※ 무드 상황에 따라 평타를 섞어 사이클 조정",
+    "⚠️ 2026-08-27 사용자 제공(\"악사 가이드!! (8.27패치 이후)\" 인포그래픽): 악세서리 조율/순환/종장 세팅 기준 - 오프닝 4315→평5→평5→15 / 그 이후 반복 평평4→평5→35→15 (개조 3 4 5, 박애 스위칭 2 3 5). 위 기존 3개 사이클(조속종/조순매-월식/조순매-일식)과는 별도 자료로 원문 그대로 추가 - 어느 쪽이 최신/우선인지는 확인 안 됨(둘 다 유효할 수 있음)"
   ],
   "대검전사": [
-    "기본: 1435",
-    "콜감 세공 부족 시: 3145",
-    "3소 콜일 경우: 1345 또는 1435",
-    "그래도 콜이 부족하면: 1425"
+    "시즌2 기본 골격: 145 → 55 → 46 → 1435 및 55 반복 (심장찌르기는 브레이크 타이밍에 맞춰 차징)",
+    "발구르기(3스)가 1초 이하 남으면 기다렸다 사용, 남았어도 스사속 충분하면 2스(라이징) 먼저 써도 무방",
+    "무료 5스 / 1435 / 1425는 콜감·세공에 따른 분기(콜감 부족 시 3145, 3소 콜이면 1345 또는 1435, 그래도 부족하면 1425)",
+    "⚠️ 위 조합은 세팅·상황에 따라 갈리는 기본 골격이며 절대 고정 사이클은 아님"
+  ],
+  "석궁사수": [
+    "🎯 꿰화산 [146][범용성 246]\n시작 51 / 반복 444(5)132",
+    "🎯 꿰산반 [234]\n444(5)32 444(5) 112\n3스 쿨일시, 1,2 사용\n🎆궁: 444(5)444(5)32",
+    "🎯 꿰균반 [234]\n반복 4442(5)31, 모자랄 때 궁\n🎆궁: 444(5)2 444(5)2",
+    "🎯 꿰균산 [246 또는 234]\n반복 4442(5)31 산탄 쿨 돌시 53(4)1\n또는 4442(5)(2)313 4442(5)(2)113\n\n-어비스 추천 딜싸-\nYES 프록: 444 252 31 52 3(4)1 444 25 31 442 궁\nNO 프록: 444 2 31 52 31 444 2 = 31로 탄 채우고 균열 궁\n🎆궁: 444252 44425 31 52",
+    "🎯 꿰화균 [-]\n반복 4442(5)131, 모자라면 4스 2번",
+    "🎯 꿰화반 [146 또는 134]\n1 444(5) 32 444(5) 13 반복\n3스 쿨일시, 1,2 사용"
+  ],
+  "궁수": [
+    "📌 기본 사이클\n541310 → 51310\n반복",
+    "📌 궁극기 사이클\n564 → 110 → 110 → 510\n→ 54 → 110 → 110 → 510",
+    "📌 바람결 0 시작\n564 → 110 → 110 → 510 → 110 ...",
+    "📌 바람결이 남아있거나 풀게이지\n654 → 131 → 510 → 110 ...",
+    "상황(적 위치·패턴·바람결 잔량)에 따라 1·2·3스킬을 유동적으로 섞어 쓰며, 기본 골격은 위 사이클을 유지"
+  ],
+  "검술사": [
+    "시즌2(최신) 핵심: 모든 비검을 14로만 터는 '쐐기 검술'이 시즌2 검술 트리 중 최고 효율 - 집중 게이지(치명·스킬 강화)를 최대한 유지하며 14 반복, 평정 스택 유지에 신경쓸 것",
+    "⚠️ 시즌2 재검증 필요 (시즌1 참고): 관평일 1345·1344(집중 on) / 1445(집중 off) · 관무맹 1344 134(공짜비검) 시작, 14(비검쿨시 2)34 반복 또는 1344"
+  ],
+  "기사": [
+    "⚠️ 시즌2 재검증 필요: 서약(기사단의 서약) 켜짐 시 [4-평-3-1] 반복(방패 빛날 때 평-3으로 4스 빠르게 굴리기), 안 켜졌으면 [5-평-3-1] 또는 1-평 섞기",
+    "명예 게이지를 채워 서약을 자주 발동시키는 게 핵심 - 서약 지속 중 4스 5~6회가 목표",
+    "돌파 135(지진 강화) / 156(기사단 소집) / 145(격돌) 세팅별로 갈릴 수 있음"
+  ],
+  "전사": [
+    "운용형(고정 사이클 없음) - 투지 관리가 핵심",
+    "풀투지에서 붕괴 → 극점 → 풀투지 극점 → 붕괴 식으로 교차 사용",
+    "룬트리별로 다름: 패기/돌격/붕괴 조합은 무기룬 쿨감 고정, 1스 미사용, 유동적 운용 / 맹공/극점/붕괴 조합은 투지 사용처가 고정된 편"
+  ],
+  "도적": [
+    "시즌2(최신): 중독딜이 사실상 삭제되고 평타 지속딜러로 개편됨. 60렙 패시브(평타 3회시 쿨감)로 시즌 스킬이 평타 기반 랜덤 발동 - 고정 사이클보다 평타 유지+오버차지 관리가 핵심",
+    "덫(스플린터 트랩) 룬이 사실상 필수, 은신은 유틸로 활용",
+    "(시즌1, 현재는 폐기된 방식) 독무 41532평 반복 - 시즌2에서 덫 룬 채용으로 더 이상 사용되지 않음"
+  ],
+  "듀얼블레이드": [
+    "운용형(고정 사이클 없음) - 질풍/버블 획득이 랜덤이라 정형화된 숫자 사이클이 없음",
+    "일반 규칙: 5스는 보통 0~1버블일 때 사용(버블 기댓값 3), 단 3버블 상태에서 5스 쿨이 돌면 5-5-5로 연속 사용",
+    "강화 스킬은 대부분 강화5가 최강(4스 버프 돌릴 때는 예외) - 4스(리버레이트)는 끊기지 않게 유지, 궁 돌 때마다 사용"
+  ],
+  "격투가": [
+    "⚠️ 시즌2 재검증 필요(2025년 6월 시즌2 정식출시 전 개발단계 자료): 강격 2351 44 3141 / 무방비(브레이크) 시 2352 44 3142 / 궁극기 시 2351 2351 / 무방비+궁극기 시 2352 2352",
+    "강격&약점 세팅: 2351 444 311 / 무방비 시 2352 444 312",
+    "열혈 세팅: 525351 444 11 / 무방비 525352 444 12, 궁 시 5255 5535"
+  ],
+  "장궁병": [
+    "⚠️ 시즌2 재검증 필요(2025년 10월 시즌1 자료, 작성자 본인도 정확한지 확신 못한다고 밝힘): 초내돌 4321534 62223 / 비내돌 313432평353134 62223",
+    "궁극기 회전율이 전 직업 중 최상급이라 딜사이클 1바퀴에 궁극기가 자연스럽게 포함됨 - 저격 자세로 용화살 4발 충전 후 데들리 샷×3 + 드래곤 베인(잡몹 많으면 데스 스팅어 혼용)"
+  ],
+  "마법사": [
+    "⚠️ 시즌2 재검증 필요(2025년 10월 시즌1 자료): 우운서(운석+우레+서리가시) 41 시작, 12345 순서대로 / 우운산(운석+우레+빙창) 41325 시작, 쿨 되는 대로",
+    "시즌2에서는 캐스팅(빠른 스킬) 속도 확보가 핵심 - 마나 회복이 캐스팅 속도에 크게 좌우됨"
+  ],
+  "빙결술사": [
+    "운용형(고정 사이클 없음) - 3스(공격력 증가, 15초) 켠 상태 유지하며 1스 빙검 우선, 브레이크(브익) 타이밍 놓치지 않기, 궁극기 쓰기 전 4스 미리 깔아두기",
+    "서리 자원을 궁 게이지·쿨감으로 전환, 북풍 6중첩 시 '북풍의 인도자' 발동",
+    "참고: '빙빙북' 세팅에서 422111로 시작하는 사례도 있음(정형화된 사이클은 아님)"
+  ],
+  "전격술사": [
+    "⚠️ 사이클 미정립 상태(작성자 본인이 직접 밝힘, 시즌2 재검증 필요): 5 444 2 3 1로 시작, 불(과충전 트리거) 들어올 때마다 1스, 과충전 끝나기 직전에 불이면 5스",
+    "불 들어오고 안 들어오고에 따라 사이클이 크게 바뀌어서 상황 판단(센스) 비중이 큼",
+    "과충전 스택 유지가 핵심 자원 관리, 벼락(단일 폭딜)/천둥(스택)/방전(광역) 세팅별로 운용이 다름"
+  ],
+  "암흑술사": [
+    "⚠️ 시즌2 재검증 권장(정확한 시점 불명확): 제나속 43523 또는 43352 시작 → 513 53 42 513 513 42 513 513 42 6 (3스 쿨초기화 정도에 따라 변동)",
+    "핵심은 소환수 3마리 유지 + 제물의 낙인·추가타로 3스(제나속) 쿨초를 얼마나 회전시키는지가 후반 딜을 좌우함",
+    "시즌2에서 소환 방식이 개편되어 3줄 인정 소환수가 2개로 늘어 세팅 여유가 늘었다는 평가 있음"
+  ],
+  "사제": [
+    "세팅별(시즌2 최신에 가까움, 일부 시즌1 자료 혼재 - 재검증 권장): 빛줄기 413555 225 41355 25(쿨대로) / 홀스&날개 2413544(쿨대로) / 성심날 15 43525(쿨대로 1스, 강타 쿨감시 5스, 3스 쿨시 43) / 결수성 15415325 → 가호 → 415355",
+    "5스(딜버프) 꾸준히 사용, 홀리 스피어는 타오르는 빛 패시브로 쿨초 - 강타 판정을 많이 띄우면 즉발 쿨초"
+  ],
+  "수도사": [
+    "세팅별(2026년 7월경, 시즌2): 업응광 52 1242 134 / 해뇌정(망각) 54 시작 후 깨달음 위주로 유동 운용(깨달음 안 터지면 123 사용, 1스는 최소 1회 써서 쿨 돌리기)",
+    "시즌2 인과+뇌정+등불(삼신기) 세팅 오프닝: 51354121",
+    "핵심은 진언(빛·힘·정화·평온) 활성/화신 유지 - 신성력 회복은 등불(300 소모)로"
+  ],
+  "음유시인": [
+    "⚠️ 시즌2 재검증 필요(자료 시점 혼재): 급습 24231(파랑) 또는 24213(빨강 도박) / 재치 2423513(파티 피통 보고 5→4 힐)",
+    "파란 악상(공버프)/초록 악상(힐) 관리, 브레이크 시 멜로디쇼크→승리의 세레모니(공+10%), 궁(공+30%+슈퍼아머)가 핵심"
+  ],
+  "댄서": [
+    "⚠️ 시즌2 재검증 필요(2025년 10월 시즌1 자료): 전갈발 세팅 - 133 513 5(우아우아) / 133 531 5(우아정열) / 314 513 5(정열우아) / 314 531 5(정열정열)",
+    "1템포 마지막에 5스를 쓰면 갈채 손해가 나므로, 5스는 1템포 맨 앞으로 당기거나 0템포 중간/끝에서 2타 캔슬로 배치"
   ]
 }
-},{}],20:[function(require,module,exports){
+
+},{}],30:[function(require,module,exports){
 module.exports={
   "화염술사": [
-    "치강/치연/치추중 자유영역(엠블 위대함=치강펫, 해방=치연펫, 영원한밤=치추중 자유영역이 더 좋음)"
+    "치강·치연·치추 중 자유 (위대함=치강, 해방=치연, 영원한 밤=치추)"
   ],
   "사제": [
     "치명타+추가타 (연갈색 시추)",
@@ -5335,18 +8208,97 @@ module.exports={
     "치명타+브레이크+스킬추가타 (살구색 아기 돼지, 어비스 기록갱신용)"
   ],
   "음유시인": [
-    "치명/연타/스킬공략 팻 추천"
+    "치명·연타·스킬 피해 펫 추천"
   ],
   "악사": [
-    "치명/치스공 팻 추천(조순매 세팅 기준)"
+    "치명·스킬 위력 펫 추천 (조순매 세팅)"
   ],
   "암흑술사": [
-    "방해빙 노데그 (기동성 100%)",
-    "에빠래사판다 (고유스킬 밸류가 좋음, 신속신데그20초 또는 신속태그30초)",
+    "방해 빙결 노데그(기동성 100%)",
+    "에빠래사판다(고유 스킬 밸류 좋음 · 신속 신데그 20초 또는 신속 태그 30초)",
     "진돼지 (고유스킬% 최대 초진용, 기갱용)"
+  ],
+  "마법사": [
+    "3반사신경 햄스터(치명타 위주)",
+    "노르웨이 숲 고양이(치명타+강타)",
+    "시츄(치명타+추가타)"
+  ],
+  "듀얼블레이드": [
+    "연타형: 라쿤/치마곰 또는 노르웨이 숲 고양이(치명타+연타)",
+    "추가타형: 시츄(치명타+추가타)"
+  ],
+  "댄서": [
+    "치마곰/라쿤(치명타+연타)",
+    "노르웨이 숲 고양이(치명타+강타)",
+    "시츄(치명타+추가타)"
+  ],
+  "도적": [
+    "치마곰/라쿤(치명타+연타)",
+    "시츄(치명타+추가타)"
+  ],
+  "대검전사": [
+    "노르웨이 숲 고양이(치명타+강타)",
+    "시츄(치명타+추가타)"
+  ],
+  "기사": [
+    "시츄(치명타+추가타) 또는 치마곰/라쿤(치명타+연타)",
+    "노르웨이 숲 고양이(치명타+연타)",
+    "치명타+강타 조합 펫도 활용 가능"
+  ],
+  "궁수": [
+    "시츄(치명타+추가타)",
+    "노르웨이 숲 고양이(치명타+강타)",
+    "라쿤/치마곰(치명타+연타)"
+  ],
+  "전사": [
+    "시츄, 노르웨이 숲 고양이, 돼지 계열 중 세팅(일반/기록갱신)에 맞게 선택(전사 V1 가이드 기준)",
+    "펫스킬 상세(전사 V1 가이드, 2026-08-14, 상댕): 시추/고양이는 방깍 3줄(태그작 약화), 돼지는 신신신(태그작 신속)"
+  ],
+  "검술사": [
+    "시츄(치명타+추가타)",
+    "노르웨이 숲 고양이(치명타+연타)",
+    "치명타+강타 조합 펫도 활용 가능"
+  ],
+  "격투가": [
+    "시츄(치명타+추가타)",
+    "노르웨이 숲 고양이(치명타+강타)"
+  ],
+  "장궁병": [
+    "시츄(치명타+추가타)",
+    "노르웨이 숲 고양이(치명타+강타)"
   ]
 }
-},{}],21:[function(require,module,exports){
+
+},{}],31:[function(require,module,exports){
+module.exports={
+  "_note": "스킬카드(레벨별 획득) + 스탯 우선순위. 2026-09-03 사용자가 채팅으로 직접 알려준 값 그대로 옮김(이미지 OCR 아님). 데이터 없는 직업은 자동으로 관련 섹션이 생략된다.",
+  "전사": {
+    "레벨별": [
+      { "level": 10, "name": "미식가" },
+      { "level": 15, "name": "크리티컬 어택" },
+      { "level": 20, "name": "상상 치료" },
+      { "level": 25, "name": "강타 응원" },
+      { "level": 30, "name": "전력 질주" },
+      { "level": 35, "name": "투지" },
+      { "level": 40, "name": "회복 의지" },
+      { "level": 45, "name": "전투 태세" },
+      { "level": 50, "name": "마법 유탄" },
+      { "level": 55, "name": "두꺼운 피부" },
+      { "level": 60, "name": "파죽지세" },
+      { "level": 65, "name": "체인 스트라이커" },
+      { "level": 70, "name": "광전사" },
+      { "level": 75, "name": "돌격대" },
+      { "level": 80, "name": "집중 공격" },
+      { "level": 85, "name": "각성" },
+      { "level": 90, "name": "연속 공격" },
+      { "level": 95, "name": "강격" },
+      { "level": 100, "name": "강타 각성" }
+    ],
+    "우선순위": ["힘", "기교", "행운"]
+  }
+}
+
+},{}],32:[function(require,module,exports){
 module.exports={
   "화염술사": [
     "스킬위력 4천 후반대",
@@ -5358,18 +8310,21 @@ module.exports={
     "스킬위력 5000(음식+파티효과 포함)",
     "치명타 8000 내외",
     "추가타(소생 40스택 유지)",
-    "연타(나머지 값)"
+    "연타(나머지 값)",
+    "참고(다른 세팅가이드): 추가타는 구체적으로 4000 이상 권장"
   ],
   "음유시인": [
     "치명타 8000 이상",
     "연타 5000~6000",
-    "강타(남는 스탯 투자)"
+    "강타(남는 스탯 투자)",
+    "참고(다른 세팅가이드): 연강합 8500 기준(연타 5000~6000), 치명타는 8500 이하가 적정, 추가타 2600 내외, 브레이크는 기록갱신 시 다다익선"
   ],
   "악사": [
     "치명타 8000 이상",
     "스킬위력 5000 이상",
     "연강합 5000~6000",
-    "추가타 4000~5000"
+    "추가타 4000~5000",
+    "참고(다른 세팅가이드): 빠른스킬위력은 음식 버프 포함 4800 기준"
   ],
   "암흑술사": [
     "치명타 9000",
@@ -5386,12 +8341,14 @@ module.exports={
     "치명타 8500",
     "연타 몰빵",
     "추가타 2500~3000",
-    "강타 최소화"
+    "강타 최소화",
+    "참고(다른 세팅가이드): 치명타는 최대 10000까지 확장 가능(연타강화 위주 세팅 기준)"
   ],
   "기사": [
     "치명타 8000 이상",
     "빠른스킬 4800~5000",
-    "추가타 3000 전후"
+    "추가타 3000 전후",
+    "강타는 남는 스탯에 투자(여유 스탯)"
   ],
   "수도사": [
     "치명타 8000~",
@@ -5402,1436 +8359,530 @@ module.exports={
   "대검전사": [
     "치명타 1순위",
     "강타 2순위",
-    "추가타 3순위"
+    "추가타 3순위",
+    "참고(다른 세팅가이드): 치명타 9000~, 추가타 4000~5000, 나머지를 강타에 몰빵 - 위 우선순위(강타 2순위)와 순서가 다르니 세팅에 따라 판단 필요"
+  ],
+  "마법사": [
+    "빠른스킬 3000~4000",
+    "치명타 8000",
+    "연강합(연타+강타) 6000",
+    "스킬위력·추가타는 남는 스탯에 적당히 분배"
+  ],
+  "듀얼블레이드": [
+    "치명타 10000",
+    "추가타 3000~4000",
+    "연타 5000",
+    "빠른스킬 3000"
+  ],
+  "댄서": [
+    "치명타 8000 이상",
+    "치명타 확보 후 연타 → 추가타 순으로 투자(연타 우선)"
+  ],
+  "도적": [
+    "치명타 8000 이상",
+    "연타 5000 이상",
+    "추가타는 취향껏 자유 분배"
+  ],
+  "궁수": [
+    "치명타 8000 이상",
+    "추가타 6000~7000",
+    "연타 5000"
+  ],
+  "전사": [
+    "일반: 빠른스킬 5000, 치명타 8000, 추가타 3000~5000, 나머지는 브레이크/강타",
+    "기록 갱신용(기갱): 브레이크 8000 이상 우선, 추가타(치명타·돼지 세팅 3000~3500 / 시츄 세팅 5000), 치명타"
+  ],
+  "격투가": [
+    "치명타 9000 이상",
+    "강타 5000 이상",
+    "추가타 3000 이상"
+  ],
+  "전격술사": [
+    "치명타 8000~10000",
+    "추가타 3900 이상",
+    "강타 5000",
+    "여유 스탯은 브레이크"
+  ],
+  "장궁병": [
+    "치명타 8000 이상",
+    "추가타 4000 이상",
+    "강타 7000 이상"
   ]
 }
-},{}],22:[function(require,module,exports){
+
+},{}],33:[function(require,module,exports){
 module.exports={
-  "기사": {
-    "태그": [
-      "확정",
-      "빠른 스킬"
-    ],
-    "장신구": {
-      "60%": [
-        "돌파",
-        "지진",
-        "용기"
-      ],
-      "10%": [
-        "명예",
-        "격돌"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "무너진 경계",
-        "흐릿한 형상"
-      ],
-      "그외": [
-        "열의",
-        "서광",
-        "승전",
-        "위엄",
-        "기사단장",
-        "등대지기"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "눈부신 잔영"
-      ],
-      "대체": [
-        "두 갈래 뿔"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "백금 천칭"
-      ],
-      "비고": "영원한 밤 · 1.4p 차 동급"
-    },
-    "제보": [
-      {
-        "조합": "돌파 지진 용기",
-        "개조": "135",
-        "세공": [
-          "강타",
-          "보조",
-          "생존",
-          "연타",
-          "소환"
-        ],
-        "비고": ""
-      }
-    ]
+  "baseItems": {
+    "무기": ["숏소드", "그레이트 소드", "론 엣지소드", "라이트 핼버드", "숏보우", "라이트 롱보우", "라이트 크로스보우", "우드 완드", "스노우 오브", "라운드헤드 케인", "라운드 코일", "마블 힐링 완드", "크리스탈 스태프", "서펜트 의식용 단검", "블런트 쿼터스태프", "켈틱 류트", "꽃잎 접부채", "커브드 하프", "플랫 대거", "샤프 듀얼소드", "라이트 너클"],
+    "투구": ["비늘 갑옷 투구", "가죽 갑옷 투구", "전투복 투구"],
+    "상의": ["비늘 갑옷 상의", "가죽 갑옷 상의", "전투복 상의"],
+    "하의": ["비늘 갑옷 하의", "가죽 갑옷 하의", "전투복 하의"],
+    "장갑": ["비늘 갑옷 장갑", "가죽 갑옷 장갑", "전투복 장갑"],
+    "신발": ["비늘 갑옷 신발", "가죽 갑옷 신발", "전투복 신발"],
+    "목걸": ["페리도트 네크리스"],
+    "반지": ["페리도트 링"]
   },
-  "대검전사": {
-    "태그": [
-      "유력",
-      "강타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "탄력",
-        "광전사"
-      ],
-      "30%": [
-        "절단▲"
-      ],
-      "10%": [
-        "봉쇄",
-        "반격",
-        "분노"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약"
-      ],
-      "침식": [
-        "무너진 경계",
-        "금 간 봉인",
-        "흐릿한 형상"
-      ],
-      "그외": [
-        "봉인술사",
-        "끊는 피",
-        "계승자",
-        "등대지기",
-        "녹슨 방패"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "거대한 분노"
-      ],
-      "대체": [
-        "암운/실전 픽",
-        "오랜 광기"
-      ],
-      "비고": "1픽 교체"
-    },
-    "엠블럼": {
-      "주력": [
-        "위대함"
-      ]
-    },
-    "참고": "기본기 25% 잔존 공존 지표",
-    "제보": [
-      {
-        "조합": "탄력 광전사 절단",
-        "개조": "456",
-        "세공": [
-          "강타",
-          "보조",
-          "강타쿨",
-          "보조쿨"
-        ],
-        "비고": "주류 픽"
-      }
-    ]
+  "slotOrder": ["무기", "투구", "상의", "하의", "장갑", "신발", "목걸", "반지"],
+  "sets": ["해연", "잔영"],
+  "note": "실제 시세 아이템명은 \"{세트명}의 {기본템}ZZ\" 형태(예: 해연의 숏소드ZZ, 잔영의 페리도트 네크리스ZZ)로 세트명이 아이템 이름 자체에 접두사로 들어있음 - 2026-08-23 사용자가 !시세 숏소드/!시세 페리도트 네크리스 결과로 직접 확인해줌. baseItems는 두 세트가 공유하므로 세트를 새로 추가할 때 sets 배열에 이름만 추가하면 됨(품목 목록 중복 등록 불필요)"
+}
+
+},{}],34:[function(require,module,exports){
+module.exports={
+  "_note": "배율 계산기(!배율)용 아티팩트/버프/기타 항목. 룬이랑 똑같이 이름만 입력하면 인식됨(원본 봇 '!배율입력정보' 결과 원문). 값 형식은 룬과 동일하게 [1번째,2번째,3번째] 3단계 배열.",
+  "수동스탯입력": {
+    "형식": "(상시|밤축|브익)(스탯명)(수치)",
+    "예시": ["상시공증10", "밤축피증5", "브익치확15"],
+    "설명": { "상시": "상시 적용", "밤축": "밤축 케이스에 적용", "브익": "브익 케이스에 적용" },
+    "지원스탯명": ["공증", "피증", "연피(연타피해)", "강피(강타피해)", "치확", "치피", "추확", "브익브레이크"],
+    "음수허용": true,
+    "음수예시": ["상시공증-5", "브익치확-12.5", "브익브레이크1300"],
+    "주의사항": "브익브레이크는 내 스탯에서 1200 뺀 만큼을 입력해야 합니다",
+    "_불일치_주의": "이전에 사용자가 준 '배율가이드' 매뉴얼 텍스트에는 '기본 브레이크를 1200→2500으로 변경'했고 '브익브레이크는 내 스탯에서 2500 뺀 만큼 입력'이라고 되어 있었는데, 이번 !배율입력정보 원문에는 여전히 '1200 뺀 만큼'이라고 적혀 있음 - 두 자료가 서로 다름. 어느 쪽이 최신/정확한지 추측하지 않고 그대로 기록만 해둠(둘 다 원문 그대로 보존, 계산 로직 만들 때 사용자에게 확인 필요)."
   },
-  "전사": {
-    "태그": [
-      "분기",
-      "스킬 위력"
-    ],
-    "장신구": {
-      "60%": [
-        "붕괴",
-        "돌격▲"
-      ],
-      "30%": [
-        "검투사▲",
-        "패기"
-      ],
-      "10%": [
-        "극점",
-        "맹공"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "무너진 경계",
-        "흐릿한 형상"
-      ],
-      "그외": [
-        "칼바람",
-        "위엄",
-        "서광",
-        "등대지기",
-        "아귀",
-        "승전"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "타오르는 영광"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "위대함"
-      ],
-      "비고": "1픽 교체"
-    },
-    "제보": [
-      {
-        "조합": "붕괴 돌격 검투사",
-        "개조": "246",
-        "세공": [
-          "강타",
-          "방해",
-          "이동",
-          "생존"
-        ],
-        "비고": ""
-      },
-      {
-        "조합": "붕괴 돌격 패기",
-        "개조": null,
-        "세공": null,
-        "비고": ""
-      }
-    ]
-  },
-  "검술사": {
-    "태그": [
-      "확정",
-      "연타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "관통",
-        "평정",
-        "일섬"
-      ],
-      "10%": [
-        "중검"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "교차하는 사슬",
-        "첫 번째 서약"
-      ],
-      "용문장": [
-        "별바라기",
-        "잠들지 않는 불"
-      ],
-      "침식": [
-        "무너진 경계",
-        "잿빛 장막",
-        "금 간 봉인",
-        "흐릿한 형상"
-      ],
-      "그외": [
-        "아귀",
-        "승전",
-        "계승자",
-        "수호자"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "눈부신 잔영"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "해방"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "관통 평정 일섬",
-        "개조": "456",
-        "세공": [
-          "강타",
-          "연타",
-          "이동",
-          "보조"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "궁수": {
-    "태그": [
-      "확정",
-      "연타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "닻",
-        "날렵함",
-        "매"
-      ],
-      "10%": [
-        "나선"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "교차하는 사슬",
-        "첫 번째 서약"
-      ],
-      "용문장": [
-        "별바라기",
-        "얼음 발톱"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "무너진 경계",
-        "잿빛 장막"
-      ],
-      "그외": [
-        "숲 길잡이",
-        "승전",
-        "기사단장"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "타오르는 영광"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "해방"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "닻 날렵함 매",
-        "개조": "156",
-        "세공": [
-          "연타",
-          "방해",
-          "강타"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "장궁병": {
-    "태그": [
-      "확정",
-      "강타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "초음파",
-        "호응",
-        "돌개"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약",
-        "교차하는 사슬"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "흐릿한 형상",
-        "금 간 봉인",
-        "무너진 경계"
-      ],
-      "그외": [
-        "뼈 인장",
-        "승전",
-        "칼바람",
-        "계승자",
-        "등대지기"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "타오르는 영광"
-      ],
-      "대체": [
-        "바위 칼날"
-      ],
-      "비고": "1픽 교체"
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "위대함"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "초음파 호응 돌개",
-        "개조": "23 6/4",
-        "세공": [
-          "강타",
-          "방해",
-          "연타"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "석궁사수": {
-    "태그": [
-      "분기",
-      "스킬 위력"
-    ],
-    "장신구": {
-      "60%": [
-        "꿰뚫음",
-        "반전▲"
-      ],
-      "30%": [
-        "산탄▲",
-        "균열▲",
-        "화약"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약",
-        "교차하는 사슬"
-      ],
-      "용문장": [
-        "별바라기",
-        "잠들지 않는 불"
-      ],
-      "침식": [
-        "무너진 경계",
-        "금 간 봉인",
-        "잿빛 장막"
-      ],
-      "그외": [
-        "무한한 탐욕",
-        "계승자",
-        "칼바람",
-        "승전"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "타오르는 영광"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "해방"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "꿰뚫음 반전 균열",
-        "개조": "246",
-        "세공": [
-          "원소",
-          "강타",
-          "연타"
-        ],
-        "비고": "일반-편의"
-      },
-      {
-        "조합": "꿰뚫음 산탄 균열",
-        "개조": "246",
-        "세공": null,
-        "비고": "짧은 극딜"
-      },
-      {
-        "조합": "꿰뚫음 산탄 화약",
-        "개조": "146",
-        "세공": null,
-        "비고": "고점-시즈"
-      }
-    ]
-  },
-  "마법사": {
-    "태그": [
-      "분기",
-      "빠른 스킬"
-    ],
-    "장신구": {
-      "60%": [
-        "운석",
-        "우레"
-      ],
-      "30%": [
-        "서리가시",
-        "빙창▲"
-      ],
-      "10%": [
-        "산사태"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "흐릿한 형상",
-        "무너진 경계"
-      ],
-      "그외": [
-        "봉인술사",
-        "무한한 탐욕",
-        "계승자",
-        "승전",
-        "칼바람",
-        "잊힌 맹약"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "계시+"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "고결함"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "운석 우레 서리가시",
-        "개조": "123",
-        "세공": [
-          "원소",
-          "방해",
-          "강타"
-        ],
-        "비고": ""
-      },
-      {
-        "조합": "운석 우레 빙창",
-        "개조": null,
-        "세공": null,
-        "비고": ""
-      }
-    ]
-  },
-  "빙결술사": {
-    "태그": [
-      "확정",
-      "스킬 위력"
-    ],
-    "장신구": {
-      "60%": [
-        "빙하",
-        "설원▲",
-        "북풍"
-      ],
-      "10%": [
-        "빙검"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약",
-        "교차하는 사슬"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "무너진 경계",
-        "잿빛 장막"
-      ],
-      "그외": [
-        "위엄",
-        "서광",
-        "칼바람",
-        "승전",
-        "등대지기"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "광채+"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "해방"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "빙하 설원 북풍",
-        "개조": "456",
-        "세공": [
-          "원소",
-          "소환",
-          "생존",
-          "강타"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "화염술사": {
-    "태그": [
-      "확정",
-      "스킬 위력"
-    ],
-    "장신구": {
-      "60%": [
-        "폭격",
-        "분출",
-        "청염"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약",
-        "교차하는 사슬"
-      ],
-      "용문장": [
-        "별바라기",
-        "잠들지 않는 불",
-        "얼음 발톱"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "무너진 경계",
-        "잿빛 장막"
-      ],
-      "그외": [
-        "뼈 인장",
-        "승전",
-        "계승자",
-        "수호자"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "광채+",
-        "타오르는 영광"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "위대함"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "폭격 분출 청염",
-        "개조": "136",
-        "세공": [
-          "원소",
-          "강타",
-          "연타",
-          "방해"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "전격술사": {
-    "태그": [
-      "확정",
-      "강타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "섬광",
-        "폭풍우",
-        "도관"
-      ],
-      "10%": [
-        "천둥"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약",
-        "교차하는 사슬"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "무너진 경계",
-        "흐릿한 형상"
-      ],
-      "그외": [
-        "봉인술사",
-        "무한한 탐욕",
-        "계승자",
-        "승전",
-        "아귀"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "계시+"
-      ],
-      "대체": [
-        "타오르는 영광"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "위대함"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "섬광 폭풍우 도관",
-        "개조": "245",
-        "세공": [
-          "원소",
-          "강타",
-          "보조",
-          "방해",
-          "보조쿨"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "힐러": {
-    "태그": [
-      "확정",
-      "스킬 위력"
-    ],
-    "장신구": {
-      "60%": [
-        "광륜",
-        "가호",
-        "물결"
-      ],
-      "10%": [
-        "고동침"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "교차하는 사슬",
-        "첫 번째 서약"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "잿빛 장막",
-        "무너진 경계"
-      ],
-      "그외": [
-        "금지",
-        "승전",
-        "비늘 덮인 현자",
-        "뼈 인장",
-        "바다뱀+"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "잿숯+"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "해방"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "광륜 가호 물결",
-        "개조": "345",
-        "세공": [
-          "보조",
-          "연타",
-          "보조",
-          "콜소환"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "사제": {
-    "태그": [
-      "확정",
-      "강타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "심판",
-        "집행",
-        "성전"
-      ],
-      "10%": [
-        "결속",
-        "날개"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약",
-        "교차하는 사슬"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "무너진 경계",
-        "금 간 봉인"
-      ],
-      "그외": [
-        "뼈 인장",
-        "금지",
-        "칼바람",
-        "무한한 탐욕",
-        "승전"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "광채+"
-      ],
-      "대체": [
-        "게시+"
-      ],
-      "비고": "1픽 교체"
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "위대함"
-      ],
-      "비고": "1픽 교체"
-    },
-    "제보": [
-      {
-        "조합": "심판 집행 성전",
-        "개조": "35 2/1",
-        "세공": [
-          "보조",
-          "강타",
-          "방해",
-          "강"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "수도사": {
-    "태그": [
-      "확정",
-      "빠른 스킬"
-    ],
-    "장신구": {
-      "60%": [
-        "등불",
-        "인과",
-        "뇌정"
-      ],
-      "10%": [
-        "해일"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "무너진 경계",
-        "잿빛 장막"
-      ],
-      "그외": [
-        "금지",
-        "열의+",
-        "비늘 덮인 현자",
-        "잠든 땅",
-        "승전",
-        "녹슨 방패"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "두 갈래 뿔"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "백금 천칭"
-      ],
-      "대체": [
-        "영원한 밤"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "등불 인과 뇌정",
-        "개조": "123",
-        "세공": [
-          "연타",
-          "보조",
-          "이동",
-          "방해"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "암흑술사": {
-    "태그": [
-      "유력",
-      "연타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "구속",
-        "절제▲"
-      ],
-      "30%": [
-        "광기"
-      ],
-      "10%": [
-        "나락▲",
-        "타락",
-        "속박",
-        "제사장"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "교차하는 사슬",
-        "첫 번째 서약"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "무너진 경계",
-        "금 간 봉인",
-        "잿빛 장막"
-      ],
-      "그외": [
-        "바다뱀+",
-        "봉인술사",
-        "뼈 인장",
-        "승전"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "게시+"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "해방"
-      ]
-    },
-    "참고": "기본기 24% 잔존 - 룬 보유 공백 지표",
-    "제보": [
-      {
-        "조합": "구속 절제 광기",
-        "개조": "13 4/5",
-        "세공": [
-          "소환",
-          "방해",
-          "연타",
-          "보조"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "도적": {
-    "태그": [
-      "유력",
-      "연타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "덫",
-        "폭발"
-      ],
-      "30%": [
-        "땅거미",
-        "교활함▲"
-      ],
-      "10%": [
-        "투척"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "교차하는 사슬",
-        "첫 번째 서약"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "무너진 경계",
-        "잿빛 장막"
-      ],
-      "그외": [
-        "열의+",
-        "계승자"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "두 갈래 뿔"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "해방",
-        "백금 천칭"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "덫 폭발 땅거미",
-        "개조": "34 1/2",
-        "세공": [
-          "방해",
-          "강타",
-          "연타"
-        ],
-        "비고": ""
-      },
-      {
-        "조합": "덫 폭발 교활함",
-        "개조": null,
-        "세공": null,
-        "비고": ""
-      }
-    ]
-  },
-  "듀얼블레이드": {
-    "태그": [
-      "확정",
-      "연타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "천침",
-        "교차",
-        "강화"
-      ],
-      "10%": [
-        "속행",
-        "질주"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "교차하는 사슬",
-        "첫 번째 서약"
-      ],
-      "용문장": [
-        "별바라기",
-        "잠들지 않는 불"
-      ],
-      "침식": [
-        "무너진 경계",
-        "잿빛 장막",
-        "금 간 봉인"
-      ],
-      "그외": [
-        "무한한 탐욕",
-        "숲 길잡이",
-        "승전",
-        "녹슨 방패",
-        "계승자"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "타오르는 영광"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "해방"
-      ],
-      "대체": [
-        "영원한 밤"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "천침 교차 강화",
-        "개조": "45 1/6",
-        "세공": [
-          "연타",
-          "이동",
-          "강타",
-          "보조"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "격투가": {
-    "태그": [
-      "확정",
-      "강타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "승천",
-        "강격",
-        "전진"
-      ],
-      "10%": [
-        "약점",
-        "열혈"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "첫 번째 서약",
-        "교차하는 사슬"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "무너진 경계",
-        "흐릿한 형상"
-      ],
-      "그외": [
-        "승전",
-        "아귀▲",
-        "서광",
-        "공허"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "타오르는 영광"
-      ],
-      "대체": [
-        "햇살+"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "위대함"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "승천 강격 전진",
-        "개조": "45 6/1",
-        "세공": [
-          "강타",
-          "이동",
-          "보조"
-        ],
-        "비고": ""
-      }
-    ]
-  },
-  "음유시인": {
-    "태그": [
-      "분기",
-      "연타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "무아",
-        "합주"
-      ],
-      "30%": [
-        "변주▲"
-      ],
-      "10%": [
-        "기만",
-        "조롱",
-        "급습",
-        "화음"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "교차하는 사슬",
-        "첫 번째 서약"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "무너진 경계",
-        "잿빛 장막"
-      ],
-      "그외": [
-        "긍지",
-        "비늘 덮인 현자",
-        "승전",
-        "뼈 인장",
-        "바다뱀+"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "대군주+"
-      ],
-      "대체": [
-        "타오르는 영광"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "해방"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "무아 합주 변주",
-        "개조": "134",
-        "세공": [
-          "방해",
-          "보조",
-          "연타",
-          "강타"
-        ],
-        "비고": "변주-급습"
-      }
-    ]
-  },
-  "악사": {
-    "태그": [
-      "분기",
-      "스킬 위력"
-    ],
-    "장신구": {
-      "60%": [
-        "조율"
-      ],
-      "30%": [
-        "순환▲",
-        "매혹▲",
-        "속주",
-        "종장"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "교차하는 사슬",
-        "첫 번째 서약"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "무너진 경계",
-        "금 간 봉인",
-        "잿빛 장막"
-      ],
-      "그외": [
-        "뼈 인장",
-        "칼바람",
-        "바다뱀+",
-        "승전",
-        "계승자",
-        "봉인술사"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "광채+"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "대체": [
-        "해방"
-      ]
-    },
-    "제보": [
-      {
-        "조합": "조율 순환 매혹",
-        "개조": "235",
-        "세공": [
-          "방해",
-          "연타",
-          "보조"
-        ],
-        "비고": "주류 픽"
-      },
-      {
-        "조합": "조율 속주 종장",
-        "개조": "345",
-        "세공": [
-          "방해",
-          "강타",
-          "연타"
-        ],
-        "비고": "고점-대안"
-      }
-    ]
-  },
-  "댄서": {
-    "태그": [
-      "확정",
-      "연타 강화"
-    ],
-    "장신구": {
-      "60%": [
-        "전환",
-        "발걸음",
-        "환호"
-      ],
-      "10%": [
-        "갈채"
-      ]
-    },
-    "방어구": {
-      "각성": [
-        "교차하는 사슬"
-      ],
-      "용문장": [
-        "별바라기"
-      ],
-      "침식": [
-        "금 간 봉인",
-        "잿빛 장막",
-        "무너진 경계"
-      ],
-      "그외": [
-        "계승자",
-        "숲 길잡이",
-        "승전",
-        "녹슨 방패",
-        "공허"
-      ]
-    },
-    "무기": {
-      "주력": [
-        "바위 칼날"
-      ],
-      "대체": [
-        "광채+"
-      ]
-    },
-    "엠블럼": {
-      "주력": [
-        "영원한 밤"
-      ],
-      "비고": "초월·해방 - 3종 경합"
-    },
-    "참고": "기본기 23% 잔존 - 룬 보유 공백 지표",
-    "제보": [
-      {
-        "조합": "전환 발걸음 환호",
-        "개조": "35 1/6",
-        "세공": [
-          "연타",
-          "이동",
-          "강타",
-          "보조"
-        ],
-        "비고": ""
-      }
-    ]
+  "아이템버프": {
+    "광전사": { "상시": { "치확": [15, 15, 15] }, "note": "광전사 켜졌을때의 크확 15%" },
+    "광전사평균": { "상시": { "치확": [9, 9, 9] }, "note": "광전사 딜지분포함 수치적인 평균크확값" },
+    "맹공": { "상시": { "공증": [5, 10, 15] }, "note": "맹공0:5%, 맹공1:10%, 맹공2:15%" },
+    "상이비": { "브익": { "이속증가": [50, 50, 50] }, "note": "브익 때 먹었다고 가정함" },
+    "상치비": { "브익": { "치확": [100, 100, 100] }, "note": "브익 때 먹었다고 가정함" },
+    "아티가호팔라딘": { "상시": { "피증": [9, 9, 9] }, "note": "팔라딘변신 기준" },
+    "아티강인함": { "상시": { "치확": [1.8, 1.8, 1.8] }, "note": "" },
+    "아티강타": { "상시": { "강타피해": [2, 2, 2] }, "note": "" },
+    "아티기교": { "상시": { "추확": [1.8, 1.8, 1.8] }, "note": "" },
+    "아티마력": { "상시": { "스주피증": [3, 3, 3] }, "note": "캐스팅차징스킬 스주피증" },
+    "아티분노팔라딘": { "상시": { "공증": [9, 9, 9] }, "note": "팔라딘변신 최대스택 기준" },
+    "아티분쇄": { "브익": { "무방비피해": [8, 8, 8] }, "note": "" },
+    "아티수호팔라딘": { "상시": { "피증": [6, 6, 6] }, "note": "팔라딘변신 기준" },
+    "아티순수": { "상시": { "공증": [2, 2, 2] }, "note": "" },
+    "아티연격": { "상시": { "콤보피해": [2, 2, 2] }, "note": "" },
+    "아티연타": { "상시": { "연타피해": [2, 2, 2] }, "note": "" },
+    "아티영웅팔라딘": { "상시": { "공증": [5, 5, 5] }, "note": "팔라딘변신 기준" },
+    "아티원소": { "상시": { "피증": [2, 2, 2] }, "note": "원소스킬 기준, 피증2%" },
+    "아티은의기사": { "상시": { "공증": [2, 2, 2] }, "note": "" },
+    "아티조화": { "상시": { "피증": [2, 2, 2] }, "note": "" },
+    "아티확산": { "상시": {}, "note": "멀티히트 무효처리" },
+    "음유궁": { "브익": { "피증": [10, 10, 10] }, "note": "브익 때 썼다고 가정함, 쿨감유틸은 미반영" },
+    "인챈트몰아침": { "상시": { "연타피해": [1, 1, 1] }, "note": "" },
+    "인챈트분쇄": { "상시": { "강타피해": [1, 1, 1] }, "note": "" },
+    "인챈트크레센도": { "상시": { "피증": [1, 2, 3] }, "note": "크레센도0~2 : 적용피증1~3 / 직업상황/클탐상황에 맞게 자율사용" },
+    "인챈트확산": { "상시": {}, "note": "멀티히트 안나면 거의 안받아서 무옵처리" },
+    "추가보복": { "상시": { "공증": [5, 5, 10] }, "note": "보복 평균값 올리는 키워드, 추가보복2 하면 2스택씩 올림" },
+    "파죽지세": { "브익": { "치확": [10, 10, 10] }, "note": "5초만 보는 기준" },
+    "필사의일격": { "상시": { "공증": [50, 50, 50] }, "note": "공증50% 버프(10초)" }
   }
 }
-},{}],23:[function(require,module,exports){
+
+},{}],35:[function(require,module,exports){
+module.exports={
+  "_note": "배율 계산기(!배율)용 직업별 클래스 패시브 기본값. 2026-08-25 사용자가 !배율입력정보 명령어 결과를 통째로 보내줘서 그 원문을 그대로 옮김(가장 확실한 출처 - 원본 봇이 공개한 입력 기준표). 이전에 화법/암흑 2개만 있던 버전은 이 데이터로 대체됨(단, 화법은 이전에 사용자가 보내준 실제 계산 예시에 있던 '후폭풍 가동률 50% 기준' 조건 문구도 같이 살려둠 - 이번 목록에는 조건 문구가 빠져있지만 실제 예시 결과에 있었으므로 유효한 추가 정보로 보존).",
+  "화법": {
+    "raw": "공증 7%, 피증 14%, 치피 10%, 치확 5%",
+    "stats": { "공증": 7, "피증": 14, "치피": 10, "치확": 5 },
+    "condition": "후폭풍 가동률 50% 기준(사용자가 보내준 실제 계산 예시 결과에서 확인, !배율입력정보 목록 자체에는 이 조건 문구가 없음)"
+  },
+  "암흑": {
+    "raw": "공증 14%, 강타피해 5%, 치확 10%",
+    "stats": { "공증": 14, "강타피해": 5, "치확": 10 },
+    "condition": ""
+  },
+  "힐러": {
+    "raw": "공증 15%, 피증 58%, 연타피해 5%",
+    "stats": { "공증": 15, "피증": 58, "연타피해": 5 },
+    "condition": ""
+  },
+  "검술": {
+    "raw": "피증 20%, 강타피해 5%, 연타피해 5%, 치확 40%, 치피 64%",
+    "stats": { "피증": 20, "강타피해": 5, "연타피해": 5, "치확": 40, "치피": 64 },
+    "condition": ""
+  },
+  "궁수": {
+    "raw": "이속 증가 25%, 연타피해 5%",
+    "stats": { "이속증가": 25, "연타피해": 5 },
+    "condition": ""
+  },
+  "사제": {
+    "raw": "강타피해 13%, 피증 10%",
+    "stats": { "강타피해": 13, "피증": 10 },
+    "condition": ""
+  },
+  "악사": {
+    "raw": "공증 23%, 연타피해 5%",
+    "stats": { "공증": 23, "연타피해": 5 },
+    "condition": ""
+  },
+  "도적": {
+    "raw": "연타피해 5%, 추확 15%",
+    "stats": { "연타피해": 5, "추확": 15 },
+    "condition": ""
+  },
+  "전사": {
+    "raw": "공증 25%, 치확 10%, 무방비피해 3%",
+    "stats": { "공증": 25, "치확": 10, "무방비피해": 3 },
+    "condition": ""
+  },
+  "듀블": {
+    "raw": "공증 10%, 피증 20%, 치확 15%, 추확 15%, 무방비피해 5%",
+    "stats": { "공증": 10, "피증": 20, "치확": 15, "추확": 15, "무방비피해": 5 },
+    "condition": ""
+  },
+  "석궁": {
+    "raw": "치피 5%",
+    "stats": { "치피": 5 },
+    "condition": ""
+  },
+  "댄서": {
+    "raw": "연타피해 5%, 피증 15%, 치확 10%, 추확 10%",
+    "stats": { "연타피해": 5, "피증": 15, "치확": 10, "추확": 10 },
+    "condition": ""
+  },
+  "댄서다수": {
+    "raw": "연타피해 5%, 치확 10%, 추확 10%",
+    "stats": { "연타피해": 5, "치확": 10, "추확": 10 },
+    "condition": "댄서의 '다수(잡몹 등 다수 대상)' 상황 전용 패시브값으로 추정(댄서와 별도 항목으로 존재) - 정확한 구분 조건은 원문에 명시 안 됨"
+  },
+  "대검": {
+    "raw": "강타피해 5%, 공증 40%",
+    "stats": { "강타피해": 5, "공증": 40 },
+    "condition": ""
+  },
+  "미선택": {
+    "raw": "패시브 없음",
+    "stats": {},
+    "condition": "직업을 지정하지 않았을 때 기본값(패시브 전혀 반영 안 함)"
+  },
+  "_미지원_직업_참고": "이 목록(!배율입력정보)에 없는 직업 = 기사/격투가/전격술사/장궁병/빙결술사/수도사/음유시인 - 원본 봇 자체가 아직 이 직업들의 패시브를 지원하지 않는 것으로 보임(버전 히스토리의 점진적 직업 추가 이력과 일치). 이 직업들은 !배율 기능에서 '미지원'으로 명시하고 임의로 만들지 않는다."
+}
+
+},{}],36:[function(require,module,exports){
+module.exports={
+  "_note": "배율 계산기(!배율)용 룬 데이터베이스. 2026-08-25 사용자가 원본 봇의 '!배율입력정보' 명령어 결과 전체를 그대로 보내줘서 그 원문을 옮김 - 원본 봇이 공개한 가장 확실한 출처라 이전에 '배율가이드' 텍스트에서 옮겼던 99개짜리 구버전 파일을 이걸로 완전히 대체함(일부 수치가 더 정밀하게 갱신됨, 예: 광채 피증이 예전엔 20/20/20 이었는데 이번엔 20/22/24로 확인됨). 값은 전부 [1번째,2번째,3번째] 3단계 배열이며, 사용자 예시 2건(화염술사/암흑술사)의 !배율 결과와 대조해서 '이름 뒤에 붙는 숫자(0,1,2...)가 이 배열의 인덱스를 그대로 가리키고, 숫자 생략시 0번째값 사용'이라는 규칙을 검증 완료함(교차하는사슬/무너진경계투/금간봉인투는 숫자 생략시 0번째 값 일치, 첫번째서약1/얼음발톱풀1/별바라기풀1은 인덱스1 값과 일치). ⚠️ '밤축'(밤의 축복) 필드 리서치(2026-08-25): 밤의 축복은 시즌2 시즌스킬 '밤의 흔적' 중 하나로 15레벨에 특정 스킬 사용시 15초간 발동(60초 쿨타임)하는 트리거이며, 스킬 자체는 고유 수치가 없고(vortexgaming.io로 확인) 첫번째서약/교차하는사슬/위대함/해방처럼 '밤축' 태그가 붙은 장비 효과를 추가로 활성화만 시킴 - 상시 효과 위에 밤축 보너스가 '추가로'(가산) 붙는 것으로 보임(vortexgaming.io: 위대함이 상시 25%에 축복 활성화 시 '추가로' 40% 더 준다고 서술). 단, 사용자가 준 암흑술사 예시로 검산해보면 이 additive 해석으로도 공증 밤축 수치에 약 +15%p 정도 설명 안 되는 갭이 남음 - 마도저항 계산기의 '헬리5.4%+힐러20%'처럼 원본 봇이 밤축 계산에도 문서화 안 된 고정 가정치를 넣어뒀을 가능성이 있으나 확인 불가(추측 아님, 확인 안 된 사실로만 기록). 이 갭은 예시가 더 쌓이기 전까지 미해결로 둠. 참고: 피증 공식의 '헬리5.4%'는 사용자 확인(2026-08-25) 결과 '헬리오도트'라는 캐시/패키지 구매 가능 보석 - 원본 봇이 이 보석을 항상 착용했다고 가정하고 공식에 고정으로 넣어둔 값(사용자가 입력하는 값이 아니라 baked-in 상수).",
+  "룬": {
+    "가라앉은왕국": { "상시": { "공증": [15, 15, 15], "스주피증": [10, 10, 10] }, "note": "유틸미적용, 궁극기 스주피증" },
+    "갈땅": { "상시": { "추확": [12, 14, 14] }, "note": "각성 시 밸류는 갈땅각성 으로 입력" },
+    "갈땅각성": { "상시": { "추확": [42, 44, 44], "추가타시추가대미지": [18, 18, 23] }, "note": "각성 시 밸류" },
+    "갈퀴발톱": { "상시": { "스주피증": [24, 27, 30] }, "브익": { "무방비피해": [24, 27, 30] }, "note": "브레이크 스킬 스주피증" },
+    "거대한분노": { "상시": { "피증": [21, 23, 25], "스킬피증": [12, 12, 12] }, "note": "강타 안끊긴다는 기준" },
+    "거두는손길": { "상시": { "피증": [26, 28, 30] }, "note": "발동한기준" },
+    "계승자": { "상시": { "피증": [13, 15, 17], "스킬피증": [16.25, 16.25, 16.25] }, "note": "평균 2.5스택 기준, 5스택은 계승자풀 로 입력" },
+    "계승자풀": { "상시": { "피증": [13, 15, 17], "스킬피증": [32.5, 32.5, 32.5] }, "note": "5스택 기준" },
+    "계시": { "상시": { "공증": [24, 26, 28] }, "note": "유틸미적용" },
+    "고결함": { "밤축": { "피증": [48, 56, 64] }, "note": "유틸미적용" },
+    "공세": { "상시": { "피증": [27.5, 30, 32] }, "note": "풀스택기준, 특정가동률 필요하면 제보" },
+    "공허": { "상시": { "공증": [5, 7, 9] }, "note": "유틸미적용" },
+    "광전사의면갑": { "상시": { "피증": [15, 15, 15], "이속증가": [15, 15, 15] }, "note": "가동률100%기준, 피증이랑 이속만 포함" },
+    "광채": { "상시": { "피증": [20, 22, 24], "치피": [15, 15, 15] }, "note": "치피버프 트리거 충족 기준" },
+    "교차하는사슬": { "상시": { "공증": [15, 17, 19] }, "밤축": { "연타피해": [11, 11, 11], "추확": [11, 11, 11], "공증": [11, 11, 11] }, "note": "" },
+    "그믐달": { "상시": { "피증": [15, 17, 19], "공증": [10, 10, 10] }, "note": "자원 50%미만 기준" },
+    "금간봉인원": { "상시": { "치확": [16.5, 17.8, 19.1] }, "note": "0~100침식 기준" },
+    "금간봉인투": { "상시": { "치확": [33, 35.6, 38.2] }, "note": "100~300침식 기준" },
+    "긍지": { "상시": { "공증": [25, 27, 29] }, "note": "유틸미적용" },
+    "기본기": { "상시": { "피증": [20, 22, 24] }, "note": "" },
+    "기사단장": { "상시": { "피증": [5, 7, 9] }, "note": "유틸미적용" },
+    "끓는피": { "상시": { "스킬피증": [24, 25.5, 27] }, "note": "가동률 100% 기준" },
+    "날선적의": { "상시": { "공증": [6, 8, 10], "치확": [6, 6, 6], "추확": [6, 6, 6], "피증": [6, 6, 6], "이속증가": [-15, -15, -15] }, "note": "유틸미적용" },
+    "녹슨방패": { "상시": { "피증": [22, 24, 26] }, "note": "유틸미적용" },
+    "눈먼": { "상시": {}, "note": "유틸 미적용" },
+    "눈부신잔영": { "상시": {}, "note": "직피미적용, 유틸미적용" },
+    "대군주": { "상시": { "스주피증": [20, 20, 20], "공증": [16, 18, 20] }, "note": "유틸미적용, 궁극기 스주피증" },
+    "돌심장반": { "상시": { "피증": [10, 12, 14], "연타피해": [9, 9, 9] }, "note": "가동률 50% 기준, 100%로만 볼거면 돌심장풀 입력" },
+    "돌심장풀": { "상시": { "피증": [10, 12, 14], "연타피해": [18, 18, 18] }, "note": "용문 발동상황만 따진 기준" },
+    "두갈래뿔": { "상시": { "공증": [16, 18, 20] }, "note": "유틸미적용" },
+    "두영웅": { "상시": { "피증": [22, 24, 26] }, "note": "직피 미적용, 격듀댄 기준" },
+    "등대지기": { "상시": { "피증": [24, 26, 28] }, "note": "받피증미적용" },
+    "맹세": { "상시": { "공증": [10, 12, 14], "피증": [15, 15, 15] }, "note": "풀스택기준" },
+    "무너진경계원": { "상시": { "추확": [16.5, 17.8, 19.1] }, "note": "0~100침식 기준" },
+    "무너진경계투": { "상시": { "추확": [33, 35.6, 38.2] }, "note": "100~300침식 기준" },
+    "무덤지기": { "상시": { "공증": [16, 18, 20] }, "note": "유틸미적용" },
+    "무한한탐욕": { "상시": { "스주피증": [38, 40, 42] }, "note": "스킬 자원을 소모하는 스킬 스주피증" },
+    "무형기타": { "상시": { "공증": [30, 30, 30] }, "note": "조건 모두 미충족 기준" },
+    "무형용문": { "상시": { "스킬피증": [27, 27, 27] }, "note": "용문조건 기준" },
+    "무형저주": { "상시": { "피증": [30, 30, 30] }, "note": "저주조건 기준, 유틸미적용" },
+    "무형침식": { "상시": {}, "note": "침식조건 기준, 직피미적용" },
+    "바다뱀": { "상시": { "공증": [5, 5, 5], "스주피증": [31, 34, 37] }, "note": "유틸미적용, 채널링 스킬 스주피증" },
+    "바위칼날": { "상시": { "공증": [21, 23.1, 25.2], "치확": [15, 15, 15] }, "note": "풀스택기준" },
+    "백금천칭": { "상시": { "피증": [31.5, 33.75, 36] }, "note": "평추미적용, 1.5배 상시가동 기준" },
+    "번개숨결반": { "상시": { "피증": [10, 12, 14], "강타피해": [9, 9, 9] }, "note": "가동률 50% 기준, 100%로만 볼거면 번개숨결풀 입력" },
+    "번개숨결풀": { "상시": { "피증": [10, 12, 14], "강타피해": [18, 18, 18] }, "note": "용문 발동상황만 따진 기준" },
+    "별바라기반": { "상시": { "피증": [10, 12, 14], "공증": [7, 7, 7] }, "note": "가동률 50% 기준, 100%로만 볼거면 별바라기풀 입력" },
+    "별바라기풀": { "상시": { "피증": [10, 12, 14], "공증": [14, 14, 14] }, "note": "용문 발동상황만 따진 기준" },
+    "복수": { "상시": { "공증": [25, 27, 29] }, "note": "유틸미적용, 5스택 기준" },
+    "봉인술사": { "상시": { "스주피증": [25, 28, 31] }, "note": "유틸미적용, 캐스팅차징스킬 스주피증" },
+    "부서진왕관": { "상시": { "공증": [12, 13.2, 14.4], "강타피해": [13.5, 14.1, 15] }, "note": "3스택 기준" },
+    "부패": { "상시": { "공증": [15, 17, 19] }, "note": "직피미적용" },
+    "불꽃으로새긴문장": { "상시": { "피증": [20, 20, 20] }, "note": "가동상황기준, 직피미적용, 밤흔렙 45후 제보필요" },
+    "비늘덮인현자": { "상시": { "공증": [20, 22, 24] }, "note": "유틸, 파티케어 미적용" },
+    "빛바랜별": { "상시": { "피증": [31, 33, 35] }, "브익": { "무방비피해": [31, 31, 31] }, "note": "" },
+    "빛살": { "상시": { "피증": [5.5, 7.5, 9.5] }, "note": "유틸 미적용" },
+    "뼈인장": { "상시": { "스주피증": [53, 58, 63] }, "note": "3번스킬 스주피증" },
+    "사슬로묶은법전": { "상시": { "피증": [29, 29, 29] }, "note": "도발,치유 안한 기준" },
+    "사슬로묶은법전도발": { "상시": { "피증": [26, 26, 26] }, "브익": { "무방비피해": [16, 16, 16] }, "note": "도발 기준" },
+    "사슬로묶은법전치유": { "상시": { "공증": [25, 25, 25] }, "note": "치유 기준" },
+    "삼키는모래원": { "상시": { "연타피해": [27, 29, 31], "피증": [8, 8, 8] }, "note": "오염~100침식, 연강2000 기준" },
+    "삼키는모래투": { "상시": { "연타피해": [10, 12, 14], "피증": [8, 8, 8] }, "note": "101~200침식, 연강2000 기준" },
+    "서광": { "상시": { "공증": [20, 22, 24] }, "브익": { "피증": [20, 20, 20] }, "note": "브익스킬버프 받은 기준" },
+    "섬세": { "상시": { "공증": [6, 8, 10], "연타피해": [6, 6, 6], "추확": [4, 4, 4] }, "note": "각성 밸류는 섬세각성 으로 입력" },
+    "섬세각성": { "상시": { "공증": [12, 14, 16], "연타피해": [12, 12, 12], "추확": [8, 8, 8] }, "note": "각성 시 밸류" },
+    "수호자": { "상시": { "공증": [24, 26, 28], "스주피증": [20, 20, 20] }, "note": "유틸미적용, 궁극기 스주피증" },
+    "숲길잡이": { "상시": { "피증": [21, 23, 25], "이속증가": [10, 10, 10] }, "note": "상시가동 기준" },
+    "승전": { "상시": { "피증": [5, 7, 9], "치피": [22, 22, 22] }, "note": "적 20명 처치한 기준" },
+    "신기루": { "상시": { "피증": [20, 21, 22], "강타피해": [10, 11, 12] }, "note": "강타2000, 풀스택 기준" },
+    "쐐기돌": { "상시": { "피증": [9, 11, 13], "공증": [19, 19, 19] }, "note": "모든종류 룬장착, 치2000 기준" },
+    "아귀": { "상시": { "공증": [15, 17, 19] }, "브익": { "무방비피해": [12, 12, 12] }, "note": "직피미적용" },
+    "아득": { "상시": { "피증": [5, 7, 7], "치확": [5, 5, 5], "치피": [10, 10, 10] }, "note": "각성 시 밸류는 아득각성 으로 입력" },
+    "아득각성": { "상시": { "피증": [5, 7, 7], "치확": [25, 25, 25], "치피": [60, 60, 72] }, "note": "각성 시 밸류" },
+    "악몽": { "상시": {}, "note": "직피미적용" },
+    "암운": { "상시": { "강타피해": [15, 17, 19], "스킬피증": [10, 10, 10] }, "note": "조건부 가동률 100% 기준" },
+    "압도": { "상시": { "공증": [6, 8, 10], "강타피해": [6, 6, 6], "치확": [4, 4, 4] }, "note": "각성 밸류는 압도각성 으로 입력" },
+    "압도각성": { "상시": { "공증": [12, 14, 16], "강타피해": [12, 12, 12], "치확": [8, 8, 8] }, "note": "각성 시 밸류" },
+    "억눌린충동": { "상시": { "공증": [30, 32, 34], "치피": [5, 5, 5], "이속증가": [-15, -15, -15] }, "note": "유틸미적용" },
+    "얼음발톱반": { "상시": { "피증": [10, 12, 14], "추확": [12.5, 12.5, 12.5] }, "note": "반 붙혔지만 용문가동률 100% 기준(무조건 100%임)" },
+    "얼음발톱풀": { "상시": { "피증": [10, 12, 14], "추확": [12.5, 12.5, 12.5] }, "note": "용문가동률 100% 기준(무조건 100%임)" },
+    "여신": { "상시": { "피증": [29, 29, 29] }, "note": "유틸미적용" },
+    "열의": { "상시": { "피증": [7, 9, 11] }, "note": "공속,평타 미적용" },
+    "영원한밤": { "상시": { "공증": [7, 9, 11], "강타피해": [7, 7, 7], "연타피해": [7, 7, 7], "치확": [7, 7, 7], "추확": [7, 7, 7] }, "note": "유틸미적용" },
+    "오랜광기": { "상시": { "피증": [20, 22, 24] }, "note": "유틸미적용" },
+    "오팔성배": { "상시": { "공증": [17.5, 19.5, 21.5], "치피": [11, 11, 11] }, "note": "조건충족, 빠스2000, 스킬사용5회 기준" },
+    "용사냥꾼": { "상시": { "치확": [10, 10, 10], "치피": [10, 10, 10], "피증": [5, 5, 5] }, "note": "물약버프 받은 기준, 직피미적용" },
+    "용암비늘반": { "상시": { "피증": [10, 12, 14] }, "note": "직피미적용" },
+    "용암비늘풀": { "상시": { "피증": [10, 12, 14] }, "note": "직피미적용" },
+    "원정대": { "상시": { "공증": [34, 36, 38] }, "note": "" },
+    "위대함": { "상시": { "강타피해": [25, 27, 29] }, "밤축": { "강타피해": [40, 40, 40] }, "note": "직피 미적용" },
+    "위엄": { "상시": { "공증": [16, 18, 20] }, "브익": { "무방비피해": [32, 32, 32] }, "note": "유틸미적용" },
+    "유폐된어둠": { "상시": { "피증": [10, 10, 10] }, "note": "직피미적용, 받피증미적용" },
+    "은빛찬가": { "상시": { "공증": [5, 7, 9] }, "note": "유틸미적용" },
+    "일렁": { "상시": { "추확": [20.15, 22.15, 24.15] }, "note": "각성 시 밸류는 일렁각성 으로 입력" },
+    "일렁각성": { "상시": { "추확": [20.15, 22.15, 24.15], "공격시추가대미지": [30, 30, 30] }, "note": "각성 시 밸류" },
+    "잊힌맹약": { "상시": { "공증": [15, 17, 19] }, "note": "유틸미적용" },
+    "작열": { "상시": { "치확": [18, 18, 18] }, "note": "평타관련 미적용, 빛계열 4개 기준" },
+    "잠든땅": { "상시": { "연타피해": [13, 14, 15], "강타피해": [13, 14, 15] }, "note": "" },
+    "잠들지않는불반": { "상시": { "피증": [10, 12, 14], "치확": [12.5, 12.5, 12.5] }, "note": "반 붙혔지만 용문가동률 100% 기준(무조건 100%임)" },
+    "잠들지않는불풀": { "상시": { "피증": [10, 12, 14], "치확": [12.5, 12.5, 12.5] }, "note": "용문가동률 100% 기준(무조건 100%임)" },
+    "장신구": { "상시": { "상시최종대미지증가": [0, 1.5, 3.0225] }, "note": "2초월 시 1.5% 두 번 중첩" },
+    "잿빛장막원": { "상시": { "연타피해": [18, 19.5, 21] }, "note": "0~100침식 기준" },
+    "잿빛장막투": { "상시": { "연타피해": [36, 39, 42] }, "note": "100~300침식 기준" },
+    "정복자": { "상시": { "공증": [5, 7, 9], "피증": [21, 21, 21] }, "note": "적 20명 처치한 기준" },
+    "죽음": { "상시": { "공증": [20, 20, 20], "치피": [20, 20, 20] }, "note": "안죽었다고 치고 상시밸류" },
+    "창백한기수": { "상시": { "스주피증": [20, 20, 20], "공증": [17, 18, 19], "피증": [17, 18, 19] }, "note": "유틸미적용, 궁극기 스주피증" },
+    "창섬": { "상시": { "치확": [20.15, 22.15, 24.15] }, "note": "각성 시 밸류는 창섬각성 으로 입력" },
+    "창섬각성": { "상시": { "치확": [20.15, 22.15, 24.15], "치피": [32, 32, 32] }, "note": "각성 시 밸류" },
+    "첫번째서약": { "상시": { "공증": [15, 17, 19] }, "밤축": { "강타피해": [11, 11, 11], "치확": [11, 11, 11], "공증": [11, 11, 11] }, "note": "" },
+    "초월": { "상시": { "피증": [15, 15, 15], "치피": [15, 17, 19] }, "note": "둘다 상시가동 기준" },
+    "추적자": { "상시": { "강타피해": [35, 37, 39] }, "note": "너프없는기준, 특정가동률 필요하면 제보" },
+    "추적자너프": { "상시": { "강타피해": [15, 17, 19] }, "note": "너프가동률 100% 기준" },
+    "침묵": { "상시": { "피증": [33, 35, 37] }, "note": "직피미적용" },
+    "칼바람": { "상시": { "스주피증": [29, 33, 37], "치피": [10, 10, 10] }, "note": "치피 상시가동 기준, 브레이크 스킬 스주피증" },
+    "타오르는영광": { "상시": { "공증": [23.5, 25.5, 27.5] }, "note": "궁버프없는 기준, 궁사용시는 타오르는영광궁, 타오르는영광궁반 으로 입력" },
+    "타오르는영광궁": { "상시": { "공증": [65.5, 67.5, 69.5] }, "note": "풀스택궁 쓴 기준" },
+    "타오르는영광궁반": { "상시": { "공증": [44.5, 46.5, 48.5] }, "note": "6스택궁 쓴 기준" },
+    "태초": { "상시": { "스킬피증": [20, 22, 24] }, "note": "유틸미적용" },
+    "파괴자": { "상시": { "공증": [18, 20, 22] }, "브익": { "무방비피해": [48, 48, 48] }, "note": "" },
+    "폭염": { "상시": { "피증": [5, 7, 9] }, "note": "직피미적용" },
+    "해방": { "상시": { "연타피해": [25, 27, 29] }, "밤축": { "연타피해": [40, 40, 40] }, "note": "직피미적용" },
+    "햇살": { "상시": { "공증": [16, 18, 20] }, "note": "유틸미적용" },
+    "황동날개반": { "상시": { "피증": [17, 19, 21] }, "note": "가동률 50% 기준,100%로만 볼거면 황동날개풀 입력" },
+    "황동날개풀": { "상시": { "피증": [24, 26, 28] }, "note": "용문 발동상황만 따진 기준" },
+    "황혼숨결": { "상시": { "공증": [14, 15, 16] }, "note": "직피 미적용, 용계열2개, 스위2000 기준" },
+    "흐릿한형상원": { "상시": { "강타피해": [18, 19.5, 21] }, "note": "0~100침식 기준" },
+    "흐릿한형상투": { "상시": { "강타피해": [36, 39, 42] }, "note": "100~300침식 기준" }
+  }
+}
+
+},{}],37:[function(require,module,exports){
+module.exports={"schema":"goombabot-s3-jobs-v2","asOf":"2026-12-30","updated_at":"2026-12-30","sources":[{"id":"erinn","name":"에린넷 룬 채용 순위","asOf":"2026-12-30","url":"https://erinn.kr/runes?job=<직업>","role":"룬 채용률 %·순위·등급(전설/신화)·원형(+)·고대/신규 구분의 1차 기준"},{"id":"wikidb-meta","name":"마비노기 모바일 위키 DB — 클래스별 세팅(한국 서버 시즌3)","asOf":"2026-12-24","url":"https://mabinogimobile.nipponhashi.com/ko/meta/<slug>/","role":"시즌3 개조·세공·스탯·사이클·아티팩트, 12/17·12/23 패치, 신규 시즌 스킬 2종"},{"id":"wikidb-runes","name":"마비노기 모바일 위키 DB — 룬 일람","asOf":"2026-12-25","url":"https://mabinogimobile.nipponhashi.com/ko/runes/","role":"고대룬·원형룬·시즌3 신규 룬 구분(이름 매칭)"},{"id":"erinndata-cheatsheet","name":"황산갈매기 전직업 컨닝페이퍼 (erinndata.pages.dev/cheatsheet)","asOf":"채용률 2026-10-05 · 갱신 2026-11-10 (시즌2 최종)","url":"https://erinndata.pages.dev/cheatsheet/","role":"수아 님이 기존에 주로 참고한 자료 — 실전 세팅(콘텐츠별)·콤보·스탯 목표·펫·운용 팁·채용률 vs 제보. 시즌2 자료라 카드에서는 \"컨닝 10.05\" 라벨로만 표시"},{"id":"erinndata-report","name":"황산갈매기 주간 룬 채용률 리포트 12월 4주차 (erinndata.pages.dev/report, site-meta SG_CLASS)","asOf":"2026-12-28","url":"https://erinndata.pages.dev/report/","role":"에린넷 12/30 수치 교차 확인 (21직업·4부위 상위 3, 변동폭 d 포함)"}],"legend":{"tags":{"신규":"시즌3 신규 전설 장신구 룬(21종)","원형":"원형룬(+) — 시즌2 ★10 룬의 원형. 이름 뒤 +","고대":"고대룬 — 시즌3 신규 유일 효과"},"status":{"검증":"위키DB 신뢰도 보통/높음 + 에린넷 12/30 교차","참고(미확인)":"위키DB에 있으나 신뢰도 미확인","확인 중":"시즌3 검증 자료 없음(지어내지 않음)"},"pct":"에린넷 2026-12-30 채용률(%). 같은 이름이 두 번 나오면 별개 룬(기본/원형 등)이며 grade로 구분(등급이 같은 경우도 있음) — merged는 합산 값","cheatsheet":"cheatsheet = 황산갈매기 컨닝페이퍼(시즌2 10.05). 시즌3 수치가 아니므로 채용률 %에는 섞지 않고, 콘텐츠별·콤보·스탯·운용 팁에만 \"컨닝 10.05\" 라벨로 반영. 시즌3 12/28 리포트(sg_class_1228)와 에린넷 12/30 교차 249건 중 90.8%가 1%p 이내 일치(평균 0.32%p)."},"직업":{"전사":{"job":"전사","slug":"warrior","role":"탱커","confidence":"보통","tags":["중갑","스킬위력"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":45.0,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":16.4,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"유령 용","grade":"전설","pct":6.0,"tags":["고대"],"round_available":false},{"rank":4,"name":"바위 칼날","grade":"전설","pct":4.6,"tags":[],"round_available":true},{"rank":5,"name":"돌비늘 독사","grade":"전설","pct":4.0,"tags":["고대"],"round_available":false},{"rank":6,"name":"환영 까마귀","grade":"전설","pct":3.7,"tags":["고대"],"round_available":false},{"rank":7,"name":"망령 군마","grade":"전설","pct":2.9,"tags":["고대"],"round_available":false},{"rank":8,"name":"핏빛 사냥개","grade":"전설","pct":2.6,"tags":["고대"],"round_available":false},{"rank":9,"name":"그림자 거미","grade":"전설","pct":2.5,"tags":["고대"],"round_available":false},{"rank":10,"name":"창백한 기수","grade":"전설","pct":1.6,"tags":[],"round_available":true}],"merged":[{"name":"죽음","grade":"신화","pct":61.4,"tags":[],"entries":2},{"name":"유령 용","grade":"전설","pct":6.0,"tags":["고대"],"entries":1},{"name":"바위 칼날","grade":"전설","pct":4.6,"tags":[],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":4.0,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":3.7,"tags":["고대"],"entries":1},{"name":"망령 군마","grade":"전설","pct":2.9,"tags":["고대"],"entries":1},{"name":"핏빛 사냥개","grade":"전설","pct":2.6,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":2.5,"tags":["고대"],"entries":1},{"name":"창백한 기수","grade":"전설","pct":1.6,"tags":[],"entries":1}]},"armor":{"top":[{"rank":1,"name":"칼바람","grade":"전설","pct":67.5,"tags":[],"round_available":true},{"rank":2,"name":"위엄","grade":"전설","pct":60.9,"tags":[],"round_available":true},{"rank":3,"name":"무너진 경계","grade":"전설","pct":49.7,"tags":[],"round_available":true},{"rank":4,"name":"아귀","grade":"전설","pct":27.8,"tags":[],"round_available":true},{"rank":5,"name":"용 사냥꾼","grade":"신화","pct":25.7,"tags":[],"round_available":true},{"rank":6,"name":"첫 번째 서약","grade":"전설","pct":17.7,"tags":[],"round_available":true},{"rank":7,"name":"금 간 봉인","grade":"전설","pct":16.6,"tags":[],"round_available":true},{"rank":8,"name":"선봉장","grade":"전설","pct":15.9,"tags":["고대"],"round_available":false},{"rank":9,"name":"교차하는 사슬","grade":"전설","pct":14.3,"tags":[],"round_available":true},{"rank":10,"name":"마지막 겨울","grade":"전설","pct":11.6,"tags":["고대"],"round_available":false}],"merged":[{"name":"칼바람","grade":"전설","pct":67.5,"tags":[],"entries":1},{"name":"위엄","grade":"전설","pct":60.9,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":49.7,"tags":[],"entries":1},{"name":"아귀","grade":"전설","pct":27.8,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":25.7,"tags":[],"entries":1},{"name":"첫 번째 서약","grade":"전설","pct":17.7,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":16.6,"tags":[],"entries":1},{"name":"선봉장","grade":"전설","pct":15.9,"tags":["고대"],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":14.3,"tags":[],"entries":1},{"name":"마지막 겨울","grade":"전설","pct":11.6,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"붕괴+","grade":"전설","pct":85.6,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"돌격+","grade":"전설","pct":75.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"패기+","grade":"전설","pct":71.9,"tags":["원형"],"round_available":true},{"rank":4,"name":"돌격+","grade":"전설","pct":20.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":5,"name":"검투사+","grade":"전설","pct":16.2,"tags":["원형"],"round_available":true},{"rank":6,"name":"붕괴+","grade":"전설","pct":11.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":7,"name":"맹공+","grade":"전설","pct":4.5,"tags":["원형"],"round_available":true},{"rank":8,"name":"맹위","grade":"전설","pct":3.8,"tags":["신규"],"round_available":false},{"rank":9,"name":"극점+","grade":"전설","pct":2.4,"tags":["원형"],"round_available":true},{"rank":10,"name":"포효+","grade":"전설","pct":1.3,"tags":["원형"],"round_available":true}],"merged":[{"name":"붕괴+","grade":"전설","pct":96.8,"tags":["원형"],"entries":2},{"name":"돌격+","grade":"전설","pct":95.5,"tags":["원형"],"entries":2},{"name":"패기+","grade":"전설","pct":71.9,"tags":["원형"],"entries":1},{"name":"검투사+","grade":"전설","pct":16.2,"tags":["원형"],"entries":1},{"name":"맹공+","grade":"전설","pct":4.5,"tags":["원형"],"entries":1},{"name":"맹위","grade":"전설","pct":3.8,"tags":["신규"],"entries":1},{"name":"극점+","grade":"전설","pct":2.4,"tags":["원형"],"entries":1},{"name":"포효+","grade":"전설","pct":1.3,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"위대함","grade":"전설","pct":57.5,"tags":[],"round_available":true},{"rank":2,"name":"빛바랜 별","grade":"전설","pct":16.9,"tags":[],"round_available":true},{"rank":3,"name":"영원한 밤","grade":"전설","pct":5.4,"tags":[],"round_available":true},{"rank":4,"name":"다섯 번째 계절","grade":"전설","pct":3.3,"tags":["고대"],"round_available":false},{"rank":5,"name":"과격한 각인","grade":"전설","pct":3.0,"tags":["고대"],"round_available":false},{"rank":6,"name":"간교한 각인","grade":"전설","pct":2.6,"tags":["고대"],"round_available":false},{"rank":7,"name":"축복받은 각인","grade":"전설","pct":2.6,"tags":["고대"],"round_available":false},{"rank":8,"name":"변덕스러운 각인","grade":"전설","pct":2.2,"tags":["고대"],"round_available":false},{"rank":9,"name":"결의에 찬 각인","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false},{"rank":10,"name":"흉포한 각인","grade":"전설","pct":1.6,"tags":["고대"],"round_available":false}],"merged":[{"name":"위대함","grade":"전설","pct":57.5,"tags":[],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":16.9,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":5.4,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":3.3,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":3.0,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":2.6,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":2.6,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.2,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":1.8,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":1.6,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"맹위","pct":3.8,"rank":8,"grade":"전설","tags":["신규"],"merged_pct":3.8,"entries":1,"skill":"연속 베기"},"new_s3_skills":[{"name":"꺼지지 않는 희망"},{"name":"격노"}],"new_s3_skills_desc":"꺼지지 않는 희망은 아군이 행동 불능이 될 때 투지와 최종 피해를 주고, 격노는 투지 최고조에서 공격력을 올립니다(마도 저항 비례).","patch_note":{"12_17":"카운터 어택의 아마란스 킥 발동 확률이 50%→15%로 줄었고, 대신 킥 대미지가 42% 오르며 사용 시 7초간 강타 피해 +10%가 붙었습니다. 패기 룬을 낀 전장의 함성의 다음 스킬 피해 증가는 70%→50%로 내려갔습니다.","12_23":null},"skill_remodel":{"code":"246","text":"개조 246","confidence":"보통","status":"검증"},"engraving":{"text":"강방이(4스 강화, 치비) 또는 강방생(궁 강화, 궁비궁).","confidence":"보통","status":"검증","s2_tags":["방해","강타","이동"],"cheatsheet_1005":[{"name":"붕괴 · 돌격 · 패기","engrave":"세공 강타 › 방해 › 이동","mod":"개조 246","note":"보스·레이드·어비스 2·3방 — 패기 뒤 다음 스킬 1회 피해 70%↑를 브레이크에 맞춤 · 딜 스킬이 전부 강타·방해 태그라 세공은 2줄에서 멈추는 게 비용 대비 가장 좋다는 계산 제보(아이라/장미)"},{"name":"붕괴 · 돌격 · 검투사","engrave":"세공 강타 › 방해 › 생존","mod":"개조 246","note":"잡몹방(어비스 1방)·지옥 쫄방·동굴 보스 몰이 반론 잡몹방은 붕괴 대신 참격(타겟 수만큼 피해 증가, 최대 +250%) — 붕괴는 체력이 낮을수록 강해지는 단일 대상용. 1번방 참격·돌격·검투사 → 보스방 직전 붕괴·돌격·패기(아이라/장미)"}]},"stats":{"text":"브레이크 8,300 · 추가타 6,800 · 치명 7,300, 강타/스위는 버림. 컨닝페이퍼: 추가타 7000~ · 치명 9000~ · 브레이크 5000.","confidence":"보통","status":"검증","s2":["일반: 빠른스킬 5000, 치명타 8000, 추가타 3000~5000, 나머지는 브레이크/강타","기록 갱신용(기갱): 브레이크 8000 이상 우선, 추가타(치명타·돼지 세팅 3000~3500 / 시츄 세팅 5000), 치명타"],"cheatsheet_1005":["추가타 7000~ · 치명타 9000~ · 브레이크 5000","[반론] 반론 스킬 위력 5,000이 먼저 — 시즌 스킬 몰아치는 검격 계수가 스킬 위력에 비례(×0.0015, 상한 5,000 → 750%)하고 딜의 15~20% · 5,000 뒤로는 브레이크 ≈ 치명타 > 추가타 ≈ 강타 > 연타"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["시츄, 노르웨이 숲 고양이, 돼지 계열 중 세팅(일반/기록갱신)에 맞게 선택(전사 V1 가이드 기준)","펫스킬 상세(전사 V1 가이드, 2026-08-14, 상댕): 시추/고양이는 방깍 3줄(태그작 약화), 돼지는 신신신(태그작 신속)"]},"cycle":{"one_liner":"1스 풀투지 > 2스 퀘이크 > 5스 밤축+강화 > 4스 > 궁 > 4스(궁 세팅은 궁 > 4스 > 궁).","confidence":"미확인","status":"참고(미확인)","s2":["운용형(고정 사이클 없음) - 투지 관리가 핵심","풀투지에서 붕괴 → 극점 → 풀투지 극점 → 붕괴 식으로 교차 사용","룬트리별로 다름: 패기/돌격/붕괴 조합은 무기룬 쿨감 고정, 1스 미사용, 유동적 운용 / 맹공/극점/붕괴 조합은 투지 사용처가 고정된 편"],"cheatsheet_combos_1005":[{"when":"10월 보스 (브레이크 뒤)","combo":"2 (퀘이크·브익) → 5 (패기) → 6 → 4 → 1 → 3 → 3 → 4 → 2 (붕괴 마지막)","note":"꿰뚫기는 피격·무방비 때 즉시 최대 차지 + 쿨 절반 반환 → 두 번째 4가 딜 차이 · 붕괴는 체력 낮을수록 세서 마지막","by":"익명"},{"when":"10월 보스 요약","combo":"브익 → 풀투지 → 5 - 4 - 6 - 4 또는 5 - 4 - 2 - 6 - 4","note":"브익 전엔 카운터 꿰뚫기","by":"라사/뽀당이 (정리)"},{"when":"10월 쫄방","combo":"1 → 5 (풀투지·도발) → 3 (몰이) → 2 → 2 (브익) → 4 (광역 꿰뚫기)","note":"차지 중인 쫄은 3에 안 끌려옴","by":"라사/뽀당이 (정리)"},{"when":"10월 허상의 정박지","combo":"석상 → 1 → 5 → 3 (검투사) → 2 → 퀘이크 → 4","note":"어비스 지옥","by":"라사/뽀당이 (정리)"},{"when":"10월 광기의 동굴","combo":"입장 → 1 → 5 → 왼쪽 이동 → 3 (검투사) → 2 → 퀘이크 → 리젠 직후 3","note":"어비스 지옥","by":"라사/뽀당이 (정리)"}]},"artifact":{"text":"확인 중","confidence":null,"status":"확인 중"},"alternative":"드릴 30층: 3침식 + 태초, 2-1-4-5-4-2-1-3-5-4 콤보로 2밤축 클리어.","source_url":["https://erinn.kr/runes?job=전사","https://mabinogimobile.nipponhashi.com/ko/meta/warrior/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"칼바람·위엄·무너진 경계 고정 · 보스는 패기, 잡몹방은 검투사","skills_1_6":["연속 베기","블레이드 스매시","방패 치기","찌르기","전장의 함성","블레이드 임팩트"],"mods":"246|246","sg":"강타 방해 이동 강타 방해 생존","glance_1005":{"장신구":[["붕괴","96.5%"],["돌격","94.6%"],["패기","68.8%"]],"방어구":[["칼바람","84.9%"],["위엄","83.7%"],["무너진 경계","73.2%"],["아귀","63.0%"],["첫 번째 서약","44.0%"]],"무기":[["바위 칼날","32.9%"],["타오르는 영광","26.0%"]],"엠블럼":[["위대함","63.3%"],["빛바랜 별","28.8%"]]},"glance_extra_1005":{"무기":["신화 죽음 12.5%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"붕괴","pct":"96.5%"},{"name":"돌격","pct":"94.6%"},{"name":"패기","pct":"68.8%"},{"name":"검투사","pct":"26.8%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"32.9%"},{"name":"타오르는 영광","pct":"26.0%"},{"name":"죽음","pct":"12.5%"}],"엠블럼":[{"group":"엠블럼"},{"name":"위대함","pct":"63.3%"},{"name":"빛바랜 별","pct":"28.8%"}],"방어구":[{"group":"방어구"},{"name":"첫 번째 서약","pct":"44.0%"},{"name":"교차하는 사슬","pct":"30.3%"},{"name":"무너진 경계","pct":"73.2%"},{"name":"금 간 봉인","pct":"22.7%"},{"name":"칼바람","pct":"84.9%"},{"name":"위엄","pct":"83.7%"},{"name":"아귀","pct":"63.0%"},{"name":"서광","pct":"21.9%"},{"name":"용 사냥꾼","pct":"13.6%"}]},"sets":[{"name":"붕괴 · 돌격 · 패기","mod":"개조 246","sg":"강타 방해 이동","engrave":"세공 강타 › 방해 › 이동","note":"보스·레이드·어비스 2·3방 — 패기 뒤 다음 스킬 1회 피해 70%↑를 브레이크에 맞춤 · 딜 스킬이 전부 강타·방해 태그라 세공은 2줄에서 멈추는 게 비용 대비 가장 좋다는 계산 제보(아이라/장미)","by":"익명 · 라사/뽀당이 (정리) · 데이안/오디세오 · 아이라/장미"},{"name":"붕괴 · 돌격 · 검투사","mod":"개조 246","sg":"강타 방해 생존","engrave":"세공 강타 › 방해 › 생존","note":"잡몹방(어비스 1방)·지옥 쫄방·동굴 보스 몰이 반론 잡몹방은 붕괴 대신 참격(타겟 수만큼 피해 증가, 최대 +250%) — 붕괴는 체력이 낮을수록 강해지는 단일 대상용. 1번방 참격·돌격·검투사 → 보스방 직전 붕괴·돌격·패기(아이라/장미)","by":"익명 · 라사/뽀당이 (정리) · 데이안/오디세오"}],"content_sets":[{"ct":"어비스","we":"무기 대군주 · 엠블럼 위대함","armor":["첫 번째 서약","무너진 경계","칼바람","위엄","아귀"],"note":"침식은 추가타 하나만 + 부족한 치명타는 비약으로 → 고점용 위대함 · 대군주는 궁극기 빨리 채우려고 · 극점은 꿰뚫기 상향(7.16) 뒤 안 씀","by":"익명"},{"ct":"어비스·기갱·레이드","we":"무기 바위 칼날 · 엠블럼 위대함","armor":["무너진 경계","칼바람","위엄","서광","아귀"],"note":"타오르는 영광도 1티어(딜 압축) · 기갱은 빛바랜 별 — 브레이크 딜 몰빵이라 레이드도 무난","by":"라사/뽀당이 (정리)"},{"ct":"어비스 1방 (허상·동굴 잡몹방)","we":"무기 창백한 기수 / 바위 칼날 · 엠블럼 위대함","armor":["무너진 경계","위엄","칼바람","아귀","교차하는 사슬"],"note":"장신구 붕괴·돌격·검투사로 몹몰이 · 트리거가 있으면 무기 광채","by":"데이안/오디세오"},{"ct":"어비스 2방 (허상·동굴)","we":"무기 창백한 기수 / 바위 칼날 · 엠블럼 위대함","armor":["무너진 경계","위엄","칼바람","별바라기","얼음 발톱"],"note":"장신구 붕괴·돌격·패기 · 용문장 세트 · 트리거가 있으면 광채","by":"데이안/오디세오"},{"ct":"어비스 3방 (보스)","we":"무기 타오르는 영광 / 창백한 기수 · 엠블럼 위대함 / 빛바랜 별","armor":["무너진 경계","위엄","칼바람","아귀","교차하는 사슬"],"note":"장기전은 타오르는 영광·위대함, 단기전은 창백한 기수·바위 칼날·빛바랜 별 · 아귀 자리에 흐릿한 형상도 · 동굴 3방은 타오르는 영광·빛바랜 별","by":"데이안/오디세오"},{"ct":"어비스 물길 1~3방","we":"무기 타오르는 영광 · 엠블럼 빛바랜 별","armor":["무너진 경계","위엄","칼바람","아귀","교차하는 사슬"],"note":"장신구 붕괴·돌격·패기","by":"데이안/오디세오"}],"combos":[{"old":false,"when":"10월 보스 (브레이크 뒤)","combo":"2 (퀘이크·브익) → 5 (패기) → 6 → 4 → 1 → 3 → 3 → 4 → 2 (붕괴 마지막)","note":"꿰뚫기는 피격·무방비 때 즉시 최대 차지 + 쿨 절반 반환 → 두 번째 4가 딜 차이 · 붕괴는 체력 낮을수록 세서 마지막","by":"익명"},{"old":false,"when":"10월 보스 요약","combo":"브익 → 풀투지 → 5 - 4 - 6 - 4 또는 5 - 4 - 2 - 6 - 4","note":"브익 전엔 카운터 꿰뚫기","by":"라사/뽀당이 (정리)"},{"old":false,"when":"10월 쫄방","combo":"1 → 5 (풀투지·도발) → 3 (몰이) → 2 → 2 (브익) → 4 (광역 꿰뚫기)","note":"차지 중인 쫄은 3에 안 끌려옴","by":"라사/뽀당이 (정리)"},{"old":false,"when":"10월 허상의 정박지","combo":"석상 → 1 → 5 → 3 (검투사) → 2 → 퀘이크 → 4","note":"어비스 지옥","by":"라사/뽀당이 (정리)"},{"old":false,"when":"10월 광기의 동굴","combo":"입장 → 1 → 5 → 왼쪽 이동 → 3 (검투사) → 2 → 퀘이크 → 리젠 직후 3","note":"어비스 지옥","by":"라사/뽀당이 (정리)"},{"old":true,"when":"09.07 검투사 · 잡몹방","combo":"1 5 → 각 맞추고 풀투지 3 → 1 2 3 적당히","note":"풀투지 때 2 · 3 · 4","by":""},{"old":true,"when":"09.07 패기 · 보스방","combo":"1 2 3 적당히 → 풀투지 때 4 또는 2","note":"5스 쿨마다 54 · 52 · 56 연계","by":""}],"stat_goal":[{"text":"추가타 7000~ · 치명타 9000~ · 브레이크 5000","by":["라사/뽀당이 (정리)"]},{"text":"[반론] 반론 스킬 위력 5,000이 먼저 — 시즌 스킬 몰아치는 검격 계수가 스킬 위력에 비례(×0.0015, 상한 5,000 → 750%)하고 딜의 15~20% · 5,000 뒤로는 브레이크 ≈ 치명타 > 추가타 ≈ 강타 > 연타","by":["아이라/장미"]}],"tips":[{"text":"칼바람·위엄·무너진 경계 고정 — 무방비에 특화된 딜탱이라, 추가타가 늘면 브레이크가 빨리 걸려 무방비 시간을 앞당김","by":["데이안/오디세오"]},{"text":"장신구는 참격·맹공 말고 다 쓸 수 있지만 보통 패기·검투사·돌격·붕괴","by":["데이안/오디세오"]},{"text":"세공은 강·방·이와 강·방·생 반반이 이상적 (3줄작이 모자라면 뜨는 대로)","by":["익명"]},{"text":"따로 정해진 콤보는 없다는 제보도 (위 콤보는 다른 제보)","by":["익명"]},{"text":"퀵슬롯: 보스방 치명타 비약 · 유탄은 냥탄/바람유탄 → 요즘은 화염유탄","by":["익명"]},{"text":"위엄은 「전투 숙련: 수호」 조건이라 전사·기사·빙결술사에서만 켜짐","by":["아이라/장미"]},{"text":"승전(처치 중첩 치명타 피해 최대 12%, 30분 유지): 광기의 동굴은 보스 입장 때 20중첩(최대), 허상의 정박지는 14중첩이라 절반, 보스만 치는 레이드는 효과 없음","by":["아이라/장미"]},{"text":"어비스 지옥3: 마도 저항이 압력(7,800)보다 1,000 모자라면 딜이 절반 — 입장 컷 7,200이면 약 0.66배라 7,800 근처까지 올리는 게 가장 큰 이득 · 지옥2는 거의 차이 없음","by":["아이라/장미"]}],"vs_reports":[{"text":"[반론] 반론 엠블럼 1위 위대함 63.3% ↔ 영원한 밤: 위대함의 강타 피해 25%는 강타 강화와 같은 칸이라 묽어지고 밤의 축복 연동 40%는 짧은 시간만 — 영원한 밤은 공격력·치명타 확률·추가타 확률·강타·연타에 고르게 붙고 오염 시간을 줄여 무너진 경계와 잘 맞음 · 빛바랜 별(신화)이 있으면 가장 높음 (다른 제보는 위대함·빛바랜 별)","by":["아이라/장미"]},{"text":"[반론] 반론 방어구 4위 아귀 63.0% ↔ 금 간 봉인: 치명타 확률이 60%대라 금 간 봉인(침식 중 치명타 확률 33%)이 계산상 더 높음 · 첫 번째 서약·교차하는 사슬도 아귀와 비슷하거나 높음","by":["아이라/장미"]}],"diff_note":"엠블럼 1위 위대함 63.3% — 계산 제보는 영원한 밤이 더 높고, 빛바랜 별(신화)이 있으면 가장 높음 · 다른 제보는 위대함·빛바랜 별","need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"붕괴","v":96.8,"d":1.5,"new":false},{"r":"돌격","v":95.5,"d":1.3,"new":false},{"r":"패기","v":72.2,"d":9.5,"new":false}],"방어구":[{"r":"칼바람","v":69.1,"d":-3.6,"new":false},{"r":"위엄","v":61.2,"d":-5.9,"new":false},{"r":"무너진 경계","v":50,"d":-9.4,"new":false},{"r":"아귀","v":27.8,"d":-10.8,"new":false},{"r":"용 사냥꾼","v":26.4,"d":-1.4,"new":false}],"무기":[{"r":"죽음","v":61.4,"d":0.9,"new":false},{"r":"유령 용","v":6,"d":2.6,"new":false}],"엠블럼":[{"r":"위대함","v":58.3,"d":-3.5,"new":false},{"r":"빛바랜 별","v":17,"d":-3.7,"new":false}]},"line":"붕괴 · 돌격 · 패기 — 굳힘 (3·4위 차이 55.5%p)"},"card_digest":{"combo":"보스|브익→풀투지→5-4-6-4 · 쫄방|1→5→3→2→2→4","content":"보스·레이드·어비스2·3방 패기 / 잡몹방 검투사(개조 246·세공 강타·방해·생존)","pet":"확인 중 (시즌2: 시츄·고양이·돼지)","patch":{"12_17":"아마란스 킥 확률 50→15%·피해 +42%, 패기 다음 스킬 70→50%"}}},"대검전사":{"job":"대검전사","slug":"greatsword","role":"딜러","confidence":"보통","tags":["중갑","강타강화"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":25.4,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":22.8,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"그림자 거미","grade":"전설","pct":11.0,"tags":["고대"],"round_available":false},{"rank":4,"name":"돌비늘 독사","grade":"전설","pct":8.8,"tags":["고대"],"round_available":false},{"rank":5,"name":"환영 까마귀","grade":"전설","pct":7.5,"tags":["고대"],"round_available":false},{"rank":6,"name":"유령 용","grade":"전설","pct":7.1,"tags":["고대"],"round_available":false},{"rank":7,"name":"망령 군마","grade":"전설","pct":2.7,"tags":["고대"],"round_available":false},{"rank":8,"name":"거대한 분노","grade":"전설","pct":2.5,"tags":[],"round_available":true},{"rank":9,"name":"부식","grade":"전설","pct":2.4,"tags":["고대"],"round_available":false},{"rank":10,"name":"광채+","grade":"전설","pct":2.0,"tags":["원형"],"round_available":true}],"merged":[{"name":"죽음","grade":"신화","pct":48.2,"tags":[],"entries":2},{"name":"그림자 거미","grade":"전설","pct":11.0,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":8.8,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":7.5,"tags":["고대"],"entries":1},{"name":"유령 용","grade":"전설","pct":7.1,"tags":["고대"],"entries":1},{"name":"망령 군마","grade":"전설","pct":2.7,"tags":["고대"],"entries":1},{"name":"거대한 분노","grade":"전설","pct":2.5,"tags":[],"entries":1},{"name":"부식","grade":"전설","pct":2.4,"tags":["고대"],"entries":1},{"name":"광채+","grade":"전설","pct":2.0,"tags":["원형"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"끓는 피","grade":"전설","pct":68.3,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"무너진 경계","grade":"전설","pct":61.9,"tags":[],"round_available":true},{"rank":3,"name":"용 사냥꾼","grade":"신화","pct":50.7,"tags":[],"round_available":true},{"rank":4,"name":"금 간 봉인","grade":"전설","pct":42.6,"tags":[],"round_available":true},{"rank":5,"name":"봉인술사","grade":"전설","pct":22.2,"tags":[],"round_available":true},{"rank":6,"name":"영혼 약탈자","grade":"전설","pct":21.2,"tags":["고대"],"round_available":false},{"rank":7,"name":"마지막 겨울","grade":"전설","pct":15.1,"tags":["고대"],"round_available":false},{"rank":8,"name":"여름","grade":"전설","pct":15.1,"tags":["고대"],"round_available":false},{"rank":9,"name":"이면","grade":"전설","pct":10.4,"tags":["고대"],"round_available":false},{"rank":10,"name":"끓는 피","grade":"전설","pct":10.3,"tags":[],"round_available":true,"dup":true}],"merged":[{"name":"끓는 피","grade":"전설","pct":78.6,"tags":[],"entries":2},{"name":"무너진 경계","grade":"전설","pct":61.9,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":50.7,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":42.6,"tags":[],"entries":1},{"name":"봉인술사","grade":"전설","pct":22.2,"tags":[],"entries":1},{"name":"영혼 약탈자","grade":"전설","pct":21.2,"tags":["고대"],"entries":1},{"name":"마지막 겨울","grade":"전설","pct":15.1,"tags":["고대"],"entries":1},{"name":"여름","grade":"전설","pct":15.1,"tags":["고대"],"entries":1},{"name":"이면","grade":"전설","pct":10.4,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"봉쇄+","grade":"전설","pct":76.5,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"대지 파괴자","grade":"전설","pct":70.1,"tags":["신규"],"round_available":false,"dup":true},{"rank":3,"name":"무자비+","grade":"전설","pct":69.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":4,"name":"탄력+","grade":"전설","pct":24.4,"tags":["원형"],"round_available":true},{"rank":5,"name":"광전사+","grade":"전설","pct":21.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":6,"name":"절단+","grade":"전설","pct":18.1,"tags":["원형"],"round_available":true},{"rank":7,"name":"광전사+","grade":"전설","pct":5.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"대지 파괴자","grade":"전설","pct":4.1,"tags":["신규"],"round_available":false,"dup":true},{"rank":9,"name":"무자비+","grade":"전설","pct":2.6,"tags":["원형"],"round_available":true,"dup":true},{"rank":10,"name":"봉쇄+","grade":"전설","pct":2.0,"tags":["원형"],"round_available":true,"dup":true}],"merged":[{"name":"봉쇄+","grade":"전설","pct":78.5,"tags":["원형"],"entries":2},{"name":"대지 파괴자","grade":"전설","pct":74.2,"tags":["신규"],"entries":2},{"name":"무자비+","grade":"전설","pct":72.5,"tags":["원형"],"entries":2},{"name":"광전사+","grade":"전설","pct":26.7,"tags":["원형"],"entries":2},{"name":"탄력+","grade":"전설","pct":24.4,"tags":["원형"],"entries":1},{"name":"절단+","grade":"전설","pct":18.1,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"위대함","grade":"전설","pct":48.8,"tags":[],"round_available":true},{"rank":2,"name":"영원한 밤","grade":"전설","pct":21.8,"tags":[],"round_available":true},{"rank":3,"name":"다섯 번째 계절","grade":"전설","pct":7.4,"tags":["고대"],"round_available":false},{"rank":4,"name":"과격한 각인","grade":"전설","pct":4.7,"tags":["고대"],"round_available":false},{"rank":5,"name":"빛바랜 별","grade":"전설","pct":3.4,"tags":[],"round_available":true},{"rank":6,"name":"변덕스러운 각인","grade":"전설","pct":3.3,"tags":["고대"],"round_available":false},{"rank":7,"name":"흉포한 각인","grade":"전설","pct":3.3,"tags":["고대"],"round_available":false},{"rank":8,"name":"축복받은 각인","grade":"전설","pct":1.7,"tags":["고대"],"round_available":false},{"rank":9,"name":"간교한 각인","grade":"전설","pct":1.4,"tags":["고대"],"round_available":false},{"rank":10,"name":"결의에 찬 각인","grade":"전설","pct":1.0,"tags":["고대"],"round_available":false}],"merged":[{"name":"위대함","grade":"전설","pct":48.8,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":21.8,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":7.4,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":4.7,"tags":["고대"],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":3.4,"tags":[],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":3.3,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":3.3,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":1.7,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":1.4,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":1.0,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"대지 파괴자","pct":70.1,"rank":2,"grade":"전설","tags":["신규"],"merged_pct":74.2,"entries":2,"skill":"가르기"},"new_s3_skills":[{"name":"버텨내기"},{"name":"큰곰자리"}],"new_s3_skills_desc":"버텨내기는 체력을 써서 브레이크에 저항하고, 큰곰자리는 발구르기·어깨 치기 뒤 입힌 피해 일부를 모았다가 주변에 터뜨립니다.","patch_note":{"12_17":"수치 조정은 없습니다. 무자비+ 룬의 처단이 캐스팅 및 차지 스킬 피해 증가를 받지 못하던 현상만 수정됐습니다.","12_23":null},"skill_remodel":{"code":"156","text":"개조 156(어비스 456),","confidence":"보통","status":"검증"},"engraving":{"text":"강타 > 보조 > 강타쿨·보조쿨.","confidence":"보통","status":"검증","s2_tags":["강타","보조","강타/보조 쿨"],"cheatsheet_1005":[{"name":"탄력 · 광전사 · 절단","engrave":"세공 강타 › 보조 › 강타쿨·보조쿨","mod":"개조 156","note":"기본 (정리 제보) · 3줄: 강타·보조·강타쿨 또는 강타·보조·보조쿨"},{"name":"탄력 · 광전사 · 절단","engrave":"세공 강타 › 보조 › 강타쿨·보조쿨","mod":"개조 456","note":"어비스·기갱 (정리 제보) · 09.07 기본 개조"},{"name":"탄력 · 무자비 · 절단","engrave":"","mod":"","note":"어비스 잡몹방·던전 — 광전사 대신 무자비가 더 빠름 반론 영상 댓글: 예열이 필요한 룬이라 어비스 잡몹방·기갱에서는 안 씀, 일반·심층 던전·사냥터에서나 유용"}]},"stats":{"text":"추가타 7000~ · 치명 9000~(최대) · 강타 강화 4300.","confidence":"보통","status":"검증","s2":["치명타 1순위","강타 2순위","추가타 3순위","참고(다른 세팅가이드): 치명타 9000~, 추가타 4000~5000, 나머지를 강타에 몰빵 - 위 우선순위(강타 2순위)와 순서가 다르니 세팅에 따라 판단 필요"],"cheatsheet_1005":["추가타 7000~ · 치명타 9000~(최대) · 강타 강화 4300"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["노르웨이 숲 고양이(치명타+강타)","시츄(치명타+추가타)"]},"cycle":{"one_liner":"확인 중","confidence":null,"status":"확인 중","s2":["시즌2 기본 골격: 145 → 55 → 46 → 1435 및 55 반복 (심장찌르기는 브레이크 타이밍에 맞춰 차징)","발구르기(3스)가 1초 이하 남으면 기다렸다 사용, 남았어도 스사속 충분하면 2스(라이징) 먼저 써도 무방","무료 5스 / 1435 / 1425는 콜감·세공에 따른 분기(콜감 부족 시 3145, 3소 콜이면 1345 또는 1435, 그래도 부족하면 1425)","⚠️ 위 조합은 세팅·상황에 따라 갈리는 기본 골격이며 절대 고정 사이클은 아님"],"cheatsheet_combos_1005":[{"when":"10월 기본","combo":"1 4 3 1 5 → 1 4 2 5","note":"","by":"라사/뽀당이 (정리)"},{"when":"10월 심화","combo":"1 4 3 5 → 1 → 5 (공짜 바람가르기) → 1 4 5 (바람가르기) → 1 1 4 5 → 1 4 3 5 반복","note":"","by":"라사/뽀당이 (정리)"}]},"artifact":{"text":"분쇄 기교 조화 마력 마력(댓글 1건).","confidence":"미확인","status":"참고(미확인)"},"alternative":"정박지 오토: 광채 빛별 / 잠불 별바 경계 서약 승전 / 광전사 탄력 분노. 변형 장신구·엠블 다이어트로 최대 체력을 낮춰 보복 스택을 빠르게.","source_url":["https://erinn.kr/runes?job=대검전사","https://mabinogimobile.nipponhashi.com/ko/meta/greatsword/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"끓는 피·봉인술사 고정 + 침식 둘(무너진 경계·금 간 봉인) · 5번째는 용 사냥꾼이 있으면 그 자리","skills_1_6":["회전 베기","라이징 스매시","어깨 치기","가르기","대검술","필사의 일격"],"mods":"156|456|","sg":"강타쿨 보조쿨 강타 보조 강타쿨 보조쿨 강타 보조 ","glance_1005":{"장신구":[["탄력","98.8%"],["광전사","93.4%"],["절단","77.3%"]],"방어구":[["끓는 피","85.4%"],["무너진 경계","78.1%"],["금 간 봉인","75.2%"],["봉인술사","74.2%"],["첫 번째 서약","27.2%"],["무한한 탐욕","25.6%"]],"무기":[["거대한 분노","49.2%"],["암운","20.7%"]],"엠블럼":[["위대함","67.8%"]]},"glance_extra_1005":{"무기":["신화 죽음 13.8%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"탄력","pct":"98.8%"},{"name":"광전사","pct":"93.4%"},{"name":"절단","pct":"77.3%"},{"name":"봉쇄","pct":"11.1%"},{"name":"분노","pct":"10.3%"}],"무기":[{"group":"무기"},{"name":"거대한 분노","pct":"49.2%"},{"name":"암운","pct":"20.7%"},{"name":"죽음","pct":"13.8%"}],"엠블럼":[{"group":"엠블럼"},{"name":"위대함","pct":"67.8%"},{"name":"영원한 밤","pct":"24.8%"}],"방어구":[{"group":"방어구"},{"name":"첫 번째 서약","pct":"27.2%"},{"name":"무너진 경계","pct":"78.1%"},{"name":"금 간 봉인","pct":"75.2%"},{"name":"끓는 피","pct":"85.4%"},{"name":"봉인술사","pct":"74.2%"},{"name":"무한한 탐욕","pct":"25.6%"},{"name":"승전","pct":"21.6%"},{"name":"용 사냥꾼","pct":"19.2%"}]},"sets":[{"name":"탄력 · 광전사 · 절단","mod":"개조 156","sg":"강타쿨 보조쿨 강타 보조","engrave":"세공 강타 › 보조 › 강타쿨·보조쿨","note":"기본 (정리 제보) · 3줄: 강타·보조·강타쿨 또는 강타·보조·보조쿨","by":"라사/뽀당이 (정리)"},{"name":"탄력 · 광전사 · 절단","mod":"개조 456","sg":"강타쿨 보조쿨 강타 보조","engrave":"세공 강타 › 보조 › 강타쿨·보조쿨","note":"어비스·기갱 (정리 제보) · 09.07 기본 개조","by":"라사/뽀당이 (정리)"},{"name":"탄력 · 무자비 · 절단","mod":"","sg":"","engrave":"","note":"어비스 잡몹방·던전 — 광전사 대신 무자비가 더 빠름 반론 영상 댓글: 예열이 필요한 룬이라 어비스 잡몹방·기갱에서는 안 씀, 일반·심층 던전·사냥터에서나 유용","by":"아이라/꿀준"}],"content_sets":[{"ct":"콘텐츠 무관","we":"무기 광채 · 엠블럼 위대함","armor":["끓는 피","봉인술사","무너진 경계","금 간 봉인","용 사냥꾼"],"note":"광채는 화염 2줄 펫이 있어서 — 없으면 거대한 분노 · 침식 두 개로 효과 발동 · 용 사냥꾼이 첫 번째 서약 자리","by":"아이라/꿀준"},{"ct":"어비스 지옥·기갱 (고점·수동)","we":"무기 거대한 분노 · 엠블럼 위대함","armor":["금 간 봉인","교차하는 사슬","끓는 피","봉인술사","무한한 탐욕"],"note":"대체 승전·빛살 · 신화 용 사냥꾼 0티어, 무형 1티어","by":"라사/뽀당이 (정리)"}],"combos":[{"old":false,"when":"10월 기본","combo":"1 4 3 1 5 → 1 4 2 5","note":"","by":"라사/뽀당이 (정리)"},{"old":false,"when":"10월 심화","combo":"1 4 3 5 → 1 → 5 (공짜 바람가르기) → 1 4 5 (바람가르기) → 1 1 4 5 → 1 4 3 5 반복","note":"","by":"라사/뽀당이 (정리)"},{"old":true,"when":"09.07 초급","combo":"1 4 2 5 → 1 4 3 5","note":"결국 바람가르기 중심이라 1425·1435는 같은 계열(제보)","by":""},{"old":true,"when":"09.07 중급","combo":"1 4 3 1 5 → 1 4 3 5","note":"","by":""},{"old":true,"when":"09.07 쿨감 없을 때","combo":"1 4 3 1 5 → 1 4 2 5","note":"보조쿨 보석·쿨감 룬 유무에 따라 갈림","by":""},{"old":true,"when":"09.07 상급 · 오프닝","combo":"3 1 4 5 (심찌) → 5 5 (바람) → 6 5 (바람) → 이후 1 4 3 5 반복","note":"90초마다 중간에 145","by":""}],"stat_goal":[{"text":"추가타 7000~ · 치명타 9000~(최대) · 강타 강화 4300","by":["라사/뽀당이 (정리)"]}],"tips":[],"vs_reports":[{"text":"정리 제보의 방어구에는 무너진 경계(채용률 78.1%)가 없다 — 다른 제보는 침식 두 개(무너진 경계+금 간 봉인)","by":[]}],"diff_note":"정리 제보의 방어구에는 무너진 경계(채용률 78.1%)가 없다 — 다른 제보는 침식 두 개(무너진 경계+금 간 봉인)","need":"더 필요한 제보 오토 대검 무기 — 추적자가 암운·거대한 분노보다 시간이 좋게 나오는지 (질문 제보 1건)"},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"봉쇄","v":78.5,"d":39.4,"new":false},{"r":"대지 파괴자","v":74.2,"d":33.0,"new":false},{"r":"무자비","v":72.5,"d":38.9,"new":false}],"방어구":[{"r":"끓는 피","v":78.6,"d":4.2,"new":false},{"r":"무너진 경계","v":62.6,"d":-0.4,"new":false},{"r":"용 사냥꾼","v":55.2,"d":0.4,"new":false},{"r":"금 간 봉인","v":42.8,"d":-12.6,"new":false},{"r":"봉인술사","v":22.4,"d":-28.2,"new":false}],"무기":[{"r":"죽음","v":48.2,"d":0.1,"new":false},{"r":"그림자 거미","v":11,"d":7.5,"new":false}],"엠블럼":[{"r":"위대함","v":49.4,"d":-13.8,"new":false},{"r":"영원한 밤","v":21.9,"d":4.3,"new":false}]},"line":"봉쇄 · 대지 파괴자 · 무자비 — 굳힘 (3·4위 차이 45.8%p)"},"card_digest":{"combo":"기본 1-4-3-1-5→1-4-2-5 · 심화 1-4-3-5→1→5→1-4-5→1-1-4-5→1-4-3-5 반복","content":"탄력·광전사·절단 개조 156(대안 456) · 잡몹방은 무자비·절단","pet":"확인 중 (시즌2: 시츄·고양이)","patch":{"12_17":"수치 조정 없음 · 무자비+ 처단이 캐스팅·차지 피해 증가 적용"}}},"검술사":{"job":"검술사","slug":"swordmaster","role":"딜러","confidence":"보통","tags":["중갑","연타강화"],"weapon":{"top":[{"rank":1,"name":"유령 용","grade":"전설","pct":17.6,"tags":["고대"],"round_available":false},{"rank":2,"name":"망령 군마","grade":"전설","pct":15.3,"tags":["고대"],"round_available":false},{"rank":3,"name":"죽음","grade":"신화","pct":12.3,"tags":[],"round_available":true,"dup":true},{"rank":4,"name":"타오르는 영광","grade":"전설","pct":11.1,"tags":[],"round_available":true},{"rank":5,"name":"부식","grade":"전설","pct":8.4,"tags":["고대"],"round_available":false},{"rank":6,"name":"죽음","grade":"신화","pct":7.7,"tags":[],"round_available":true,"dup":true},{"rank":7,"name":"환영 까마귀","grade":"전설","pct":6.8,"tags":["고대"],"round_available":false},{"rank":8,"name":"그림자 거미","grade":"전설","pct":4.7,"tags":["고대"],"round_available":false},{"rank":9,"name":"돌비늘 독사","grade":"전설","pct":4.4,"tags":["고대"],"round_available":false},{"rank":10,"name":"핏빛 사냥개","grade":"전설","pct":2.5,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":20.0,"tags":[],"entries":2},{"name":"유령 용","grade":"전설","pct":17.6,"tags":["고대"],"entries":1},{"name":"망령 군마","grade":"전설","pct":15.3,"tags":["고대"],"entries":1},{"name":"타오르는 영광","grade":"전설","pct":11.1,"tags":[],"entries":1},{"name":"부식","grade":"전설","pct":8.4,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":6.8,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":4.7,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":4.4,"tags":["고대"],"entries":1},{"name":"핏빛 사냥개","grade":"전설","pct":2.5,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"무너진 경계","grade":"전설","pct":52.2,"tags":[],"round_available":true},{"rank":2,"name":"교차하는 사슬","grade":"전설","pct":48.7,"tags":[],"round_available":true},{"rank":3,"name":"용 사냥꾼","grade":"신화","pct":48.6,"tags":[],"round_available":true},{"rank":4,"name":"네 갈래 창","grade":"전설","pct":23.9,"tags":["고대"],"round_available":false},{"rank":5,"name":"계승자","grade":"전설","pct":20.5,"tags":[],"round_available":true},{"rank":6,"name":"이면","grade":"전설","pct":20.1,"tags":["고대"],"round_available":false},{"rank":7,"name":"아귀","grade":"전설","pct":19.6,"tags":[],"round_available":true},{"rank":8,"name":"여름","grade":"전설","pct":18.7,"tags":["고대"],"round_available":false},{"rank":9,"name":"마지막 겨울","grade":"전설","pct":17.4,"tags":["고대"],"round_available":false},{"rank":10,"name":"선봉장","grade":"전설","pct":12.8,"tags":["고대"],"round_available":false}],"merged":[{"name":"무너진 경계","grade":"전설","pct":52.2,"tags":[],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":48.7,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":48.6,"tags":[],"entries":1},{"name":"네 갈래 창","grade":"전설","pct":23.9,"tags":["고대"],"entries":1},{"name":"계승자","grade":"전설","pct":20.5,"tags":[],"entries":1},{"name":"이면","grade":"전설","pct":20.1,"tags":["고대"],"entries":1},{"name":"아귀","grade":"전설","pct":19.6,"tags":[],"entries":1},{"name":"여름","grade":"전설","pct":18.7,"tags":["고대"],"entries":1},{"name":"마지막 겨울","grade":"전설","pct":17.4,"tags":["고대"],"entries":1},{"name":"선봉장","grade":"전설","pct":12.8,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"평정+","grade":"전설","pct":80.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"일섬+","grade":"전설","pct":77.7,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"일도양단","grade":"전설","pct":61.1,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"일도양단","grade":"전설","pct":34.2,"tags":["신규"],"round_available":false,"dup":true},{"rank":5,"name":"맹렬+","grade":"전설","pct":16.7,"tags":["원형"],"round_available":true},{"rank":6,"name":"평정+","grade":"전설","pct":16.6,"tags":["원형"],"round_available":true,"dup":true},{"rank":7,"name":"관통+","grade":"전설","pct":2.4,"tags":["원형"],"round_available":true},{"rank":8,"name":"중검+","grade":"전설","pct":1.9,"tags":["원형"],"round_available":true},{"rank":9,"name":"일섬+","grade":"전설","pct":1.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":10,"name":"낙화+","grade":"전설","pct":0.9,"tags":["원형"],"round_available":true}],"merged":[{"name":"평정+","grade":"전설","pct":96.8,"tags":["원형"],"entries":2},{"name":"일도양단","grade":"전설","pct":95.3,"tags":["신규"],"entries":2},{"name":"일섬+","grade":"전설","pct":79.1,"tags":["원형"],"entries":2},{"name":"맹렬+","grade":"전설","pct":16.7,"tags":["원형"],"entries":1},{"name":"관통+","grade":"전설","pct":2.4,"tags":["원형"],"entries":1},{"name":"중검+","grade":"전설","pct":1.9,"tags":["원형"],"entries":1},{"name":"낙화+","grade":"전설","pct":0.9,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"해방","grade":"전설","pct":55.8,"tags":[],"round_available":true},{"rank":2,"name":"다섯 번째 계절","grade":"전설","pct":6.8,"tags":["고대"],"round_available":false},{"rank":3,"name":"영원한 밤","grade":"전설","pct":6.4,"tags":[],"round_available":true},{"rank":4,"name":"위대함","grade":"전설","pct":5.1,"tags":[],"round_available":true},{"rank":5,"name":"빛바랜 별","grade":"전설","pct":4.9,"tags":[],"round_available":true},{"rank":6,"name":"과격한 각인","grade":"전설","pct":3.7,"tags":["고대"],"round_available":false},{"rank":7,"name":"변덕스러운 각인","grade":"전설","pct":3.2,"tags":["고대"],"round_available":false},{"rank":8,"name":"축복받은 각인","grade":"전설","pct":3.2,"tags":["고대"],"round_available":false},{"rank":9,"name":"간교한 각인","grade":"전설","pct":2.7,"tags":["고대"],"round_available":false},{"rank":10,"name":"결의에 찬 각인","grade":"전설","pct":2.5,"tags":["고대"],"round_available":false}],"merged":[{"name":"해방","grade":"전설","pct":55.8,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":6.8,"tags":["고대"],"entries":1},{"name":"영원한 밤","grade":"전설","pct":6.4,"tags":[],"entries":1},{"name":"위대함","grade":"전설","pct":5.1,"tags":[],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":4.9,"tags":[],"entries":1},{"name":"과격한 각인","grade":"전설","pct":3.7,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":3.2,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":3.2,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":2.7,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":2.5,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"일도양단","pct":61.1,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":95.3,"entries":2,"skill":"강철 쐐기"},"new_s3_skills":[{"name":"흘려보내기"},{"name":"독수리 강습"}],"new_s3_skills_desc":"흘려보내기는 스킬 사용 중 급소 회피를 올리고, 독수리 강습은 간파를 주기적으로 대체해 강습 중 비검을 재사용 대기 시간 없이 쓰게 합니다.","patch_note":{"12_17":"강철 쐐기·질풍 베기·간파·비검 파생기·질풍태세 돌진·검은 칼날이 모두 40%, 칼집 치기가 43%, 일섬이 60% 올랐습니다. 집중의 치명타 피해 증가는 30%→40%, 평정 룬은 집중력을 최대 30 소모해 비검 피해를 최대 120% 올리는 방식으로 바뀌었습니다.","12_23":null},"skill_remodel":{"code":"456","text":"개조 456,","confidence":"보통","status":"검증"},"engraving":{"text":"강타 > 보조 > 이동(강연이로 바꾼 제보도).","confidence":"보통","status":"검증","s2_tags":["강타","연타","이동"],"cheatsheet_1005":[{"name":"관통 · 평정 · 맹렬","engrave":"세공 강타 › 보조 › 이동","mod":"개조 456","note":"기갱·레이드·나이트메어 드릴 · 세공은 2줄 강타·보조, 3줄 강타·이동·보조(제보 2건) · 중검은 조건부 — 광기의 동굴 보스·카브락·드릴(빠른 브레이크가 필요 없을 때)은 가능, 서큐버스는 금지(브레이크가 사라짐), 그 밖의 기갱은 브레이크 때문에 어려움"},{"name":"관통 · 평정 · 일섬","engrave":"세공 강타 › 보조 › 이동","mod":"개조 456","note":"일반 사냥(오토·궁을 안 쓸 때) — 일섬은 오토 사냥 세팅에만"},{"name":"관통 · 평정 · 일섬","engrave":"세공 강타 23 · 연타 25 · 보조 6 · 이동 6 · 방해 5 · 생존 1","mod":"개조 456","note":"콘텐츠 무관 · 3줄은 강·보·이 / 강·연·보 / 강·연·이를 맞추는 중 · 나이트메어 드릴 데미안 서버 검술사 82위 정정 3줄은 강타·이동·보조 한 종류로 바뀌었다는 제보 2건"},{"name":"관통 · 평정 · 일섬","engrave":"세공 강타 › 연타·이동·보조","mod":"개조 456","note":"일섬 79.7% · 09.07 세팅"}]},"stats":{"text":"제보: 연타 강화 5,000 · 추가타 2,000~3,000.","confidence":"미확인","status":"참고(미확인)","s2":["치명타 8500","연타 몰빵","추가타 2500~3000","강타 최소화","참고(다른 세팅가이드): 치명타는 최대 10000까지 확장 가능(연타강화 위주 세팅 기준)"],"cheatsheet_1005":["연타 강화 5,000 · 추가타 2,000~3,000 · 나머지는 치명타 — 펫 치브·치추·치연은 취향(어비스는 치브, 범용은 치추·치연)"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["시츄(치명타+추가타)","노르웨이 숲 고양이(치명타+연타)","치명타+강타 조합 펫도 활용 가능"]},"cycle":{"one_liner":"관중낙: 14 34 244 반복, 궁은 찰 때.","confidence":"미확인","status":"참고(미확인)","s2":["시즌2(최신) 핵심: 모든 비검을 14로만 터는 '쐐기 검술'이 시즌2 검술 트리 중 최고 효율 - 집중 게이지(치명·스킬 강화)를 최대한 유지하며 14 반복, 평정 스택 유지에 신경쓸 것","⚠️ 시즌2 재검증 필요 (시즌1 참고): 관평일 1345·1344(집중 on) / 1445(집중 off) · 관무맹 1344 134(공짜비검) 시작, 14(비검쿨시 2)34 반복 또는 1344"],"cheatsheet_combos_1005":[{"when":"10월 오토","combo":"1 · 4 · 5 만 사용 + 클래스 특화 어시스트 끄기","note":"","by":"익명"},{"when":"10월 손컨 · 쐐기 검술","combo":"1 4 1 4 위주 · 예: 1 4 4 4 1 4 4 2 1 4 3 1 4 5","note":"2·3은 1·4가 쿨일 때만(2→4, 3→4 연계 금지) · 5는 적 스킬 시전 직전(카운터)이나 브레이크 때 · 6은 스택을 쌓고 · 관통 룬의 무작위 쿨 초기화와 조건부 5스 때문에 정해진 사이클이 줄어드는 추세","by":"익명"},{"when":"10월 운용","combo":"어시스트 2 · 3 · 5 해제 + 클래스 특화 어시스트 끄기 → 평소 자동 · 보스가 나오면 5 , 틈마다 2 로 브레이크 게이지 · 브레이크되면 5 → 1 4 4 → 6 (궁)","note":"","by":"snovv"}]},"artifact":{"text":"확인 중","confidence":null,"status":"확인 중"},"alternative":"보석 2줄작이면 눈부신 잔영+영원한 밤(오토).","source_url":["https://erinn.kr/runes?job=검술사","https://mabinogimobile.nipponhashi.com/ko/meta/swordmaster/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"교차하는 사슬·무너진 경계·아귀 고정 · 기갱·레이드는 타오르는 영광+해방, 오토 사냥은 눈부신 잔영(제보)","skills_1_6":["강철 쐐기","칼집 치기","질풍 베기","비검","간파","일섬"],"mods":"456","sg":"강타 연타 보조 이동","glance_1005":{"장신구":[["관통","99.2%"],["평정","95.4%"],["일섬","79.7%"]],"방어구":[["아귀","74.0%"],["교차하는 사슬","71.7%"],["무너진 경계","65.1%"],["계승자","48.0%"],["별바라기","42.6%"],["잠들지 않는 불","39.8%"]],"무기":[["타오르는 영광","53.9%"],["눈부신 잔영","26.6%"]],"엠블럼":[["해방","70.7%"]]},"glance_extra_1005":{},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"관통","pct":"99.2%"},{"name":"평정","pct":"95.4%"},{"name":"일섬","pct":"79.7%"},{"name":"맹렬","pct":"14.6%"}],"무기":[{"group":"무기"},{"name":"타오르는 영광","pct":"53.9%"},{"name":"눈부신 잔영","pct":"26.6%"}],"엠블럼":[{"group":"엠블럼"},{"name":"해방","pct":"70.7%"},{"name":"영원한 밤","pct":"15.0%"}],"방어구":[{"group":"방어구"},{"name":"교차하는 사슬","pct":"71.7%"},{"name":"무너진 경계","pct":"65.1%"},{"name":"별바라기","pct":"42.6%"},{"name":"잠들지 않는 불","pct":"39.8%"},{"name":"아귀","pct":"74.0%"},{"name":"계승자","pct":"48.0%"},{"name":"수호자","pct":"28.0%"},{"name":"용 사냥꾼","pct":"16.5%"}]},"sets":[{"name":"관통 · 평정 · 맹렬","mod":"개조 456","sg":"강타 보조 이동","engrave":"세공 강타 › 보조 › 이동","note":"기갱·레이드·나이트메어 드릴 · 세공은 2줄 강타·보조, 3줄 강타·이동·보조(제보 2건) · 중검은 조건부 — 광기의 동굴 보스·카브락·드릴(빠른 브레이크가 필요 없을 때)은 가능, 서큐버스는 금지(브레이크가 사라짐), 그 밖의 기갱은 브레이크 때문에 어려움","by":"익명"},{"name":"관통 · 평정 · 일섬","mod":"개조 456","sg":"강타 보조 이동","engrave":"세공 강타 › 보조 › 이동","note":"일반 사냥(오토·궁을 안 쓸 때) — 일섬은 오토 사냥 세팅에만","by":"익명"},{"name":"관통 · 평정 · 일섬","mod":"개조 456","sg":"강타 연타 보조 이동 방해 생존","engrave":"세공 강타 23 · 연타 25 · 보조 6 · 이동 6 · 방해 5 · 생존 1","note":"콘텐츠 무관 · 3줄은 강·보·이 / 강·연·보 / 강·연·이를 맞추는 중 · 나이트메어 드릴 데미안 서버 검술사 82위 정정 3줄은 강타·이동·보조 한 종류로 바뀌었다는 제보 2건","by":"snovv"},{"name":"관통 · 평정 · 일섬","mod":"개조 456","sg":"강타 연타 보조 이동","engrave":"세공 강타 › 연타·이동·보조","note":"일섬 79.7% · 09.07 세팅","by":""}],"content_sets":[{"ct":"콘텐츠 무관","we":"무기 눈부신 잔영 · 엠블럼 영원한 밤","armor":["교차하는 사슬","무너진 경계","삼키는 모래","계승자","아귀"],"note":"보석이 대체로 2줄작이라 해방·타오르는 영광은 딜이 낮아 안 씀 (궁 딜은 길드 함선에서 확인)","by":"snovv"},{"ct":"일반 사냥 (오토·궁 안 씀)","we":"무기 눈부신 잔영 · 엠블럼 해방 / 백금 천칭","armor":["교차하는 사슬","무너진 경계","아귀","계승자","용 사냥꾼"],"note":"용 사냥꾼이면 엠블럼 해방 · 용 사냥꾼 대신 작열이면 백금 천칭 + 계승자 자리에 녹슨 방패(치명타 확률 100%를 맞추려고)","by":"익명"},{"ct":"기갱","we":"무기 타오르는 영광 · 엠블럼 해방 / 빛바랜 별","armor":["교차하는 사슬","무너진 경계","아귀","계승자","용 사냥꾼"],"note":"용 사냥꾼이 없으면 2침식: 5번째 금 간 봉인 · 1침식: 계승자·용 사냥꾼 자리에 별바라기+잠들지 않는 불 — 둘은 세트라 같이 쓰거나 둘 다 안 씀(별바라기만은 의미 없음)","by":"익명"},{"ct":"레이드","we":"무기 타오르는 영광 · 엠블럼 해방","armor":["교차하는 사슬","무너진 경계","아귀","계승자","용 사냥꾼"],"note":"또는 계승자·용 사냥꾼 자리에 별바라기+잠들지 않는 불(세트) · 카브락은 중검도, 서큐버스는 중검 금지","by":"익명"}],"combos":[{"old":false,"when":"10월 오토","combo":"1 · 4 · 5 만 사용 + 클래스 특화 어시스트 끄기","note":"","by":"익명"},{"old":false,"when":"10월 손컨 · 쐐기 검술","combo":"1 4 1 4 위주 · 예: 1 4 4 4 1 4 4 2 1 4 3 1 4 5","note":"2·3은 1·4가 쿨일 때만(2→4, 3→4 연계 금지) · 5는 적 스킬 시전 직전(카운터)이나 브레이크 때 · 6은 스택을 쌓고 · 관통 룬의 무작위 쿨 초기화와 조건부 5스 때문에 정해진 사이클이 줄어드는 추세","by":"익명"},{"old":false,"when":"10월 운용","combo":"어시스트 2 · 3 · 5 해제 + 클래스 특화 어시스트 끄기 → 평소 자동 · 보스가 나오면 5 , 틈마다 2 로 브레이크 게이지 · 브레이크되면 5 → 1 4 4 → 6 (궁)","note":"","by":"snovv"},{"old":true,"when":"09.07 관통·평정·일섬 기준","combo":"1 3 4 → 1 3 4 → 1 4 4 5 / 심화: 1 ( 3 캔슬) 4 → 1 ( 3 캔슬) 4 → 1 4 4 5","note":"오토 잔영 검술은 설정에서 1·4·5만 활성, 클래시 어시스트 특화 off","by":""},{"old":true,"when":"09.07 집중 / 비집중","combo":"집중 구간: 1 3 4 5 → 1 2 3 4 → (집중 2 5 이하까지 대기) → 1 4 3 4 / 비집중 구간: 1 4 → 2 → 1 4 5","note":"마지막 1434는 집중 25 이하에서 · 3스 캔슬은 상황 판단","by":""}],"stat_goal":[{"text":"연타 강화 5,000 · 추가타 2,000~3,000 · 나머지는 치명타 — 펫 치브·치추·치연은 취향(어비스는 치브, 범용은 치추·치연)","by":["익명"]}],"tips":[{"text":"지속딜은 오토와 손컨이 비슷(궁을 안 쓴다는 가정) — 검술사 딜은 궁에 몰려 있음","by":["익명"]},{"text":"치명타 확률 100%를 맞추는 게 중요","by":["익명"]},{"text":"금 간 봉인은 짧은 전투에 좋고 길어질수록 약해짐","by":["익명"]}],"vs_reports":[{"text":"무기·엠블럼은 제보가 갈린다 — 기갱·레이드·드릴은 채용률과 같은 타오르는 영광+해방, 눈부신 잔영은 궁을 쓰지 않는 오토 사냥용(제보) · 보석 2줄작이면 눈부신 잔영+영원한 밤(snovv)","by":[]},{"text":"[정정] 정정 방어구 5번째 별바라기·잠들지 않는 불은 둘 중 하나가 아니라 세트 — 같이 쓰거나 둘 다 안 씀(제보)","by":[]}],"diff_note":"무기·엠블럼은 제보가 갈린다 — 기갱·레이드·드릴은 채용률과 같은 타오르는 영광+해방, 눈부신 잔영은 궁을 쓰지 않는 오토 사냥용(제보) · 보석 2줄작이면 눈부신 잔영+영원한 밤(snovv)","need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"평정","v":96.8,"d":0.9,"new":false},{"r":"일도양단","v":95.3,"d":15.0,"new":false},{"r":"일섬","v":79.1,"d":-9.4,"new":false}],"방어구":[{"r":"무너진 경계","v":53.5,"d":0.7,"new":false},{"r":"용 사냥꾼","v":50.6,"d":1.1,"new":false},{"r":"교차하는 사슬","v":49.1,"d":-8.3,"new":false},{"r":"네 갈래 창","v":23.9,"d":9.4,"new":false},{"r":"계승자","v":20.5,"d":-6.9,"new":false}],"무기":[{"r":"죽음","v":20,"d":-4.6,"new":false},{"r":"유령 용","v":17.6,"d":10.0,"new":false}],"엠블럼":[{"r":"해방","v":56.6,"d":-5.2,"new":false},{"r":"다섯 번째 계절","v":6.8,"d":3.9,"new":false}]},"line":"평정 · 일도양단 · 일섬 — 굳힘 (3·4위 차이 62.4%p)"},"card_digest":{"combo":"오토 1·4·5만 (어시스트 끄기) · 손컨 1-4-1-4 위주","content":"관통·평정·맹렬 개조 456(기갱·레이드·드릴) / 일섬 개조 456(일반 사냥)","pet":"확인 중 (시즌2: 시츄·고양이)","patch":{"12_17":"주력기 +40%대(일섬 +60%)·집중 치명 피해 30→40%·평정: 집중 최대 30 소모, 비검 피해 최대 120%"}}},"기사":{"job":"기사","slug":"knight","role":"탱커","confidence":"보통","tags":["중갑","빠른스킬"],"weapon":{"top":[{"rank":1,"name":"눈부신 잔영","grade":"전설","pct":36.1,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":12.9,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"눈부신 잔영","grade":"전설","pct":6.6,"tags":[],"round_available":true,"dup":true},{"rank":4,"name":"돌비늘 독사","grade":"전설","pct":5.7,"tags":["고대"],"round_available":false},{"rank":5,"name":"환영 까마귀","grade":"전설","pct":5.7,"tags":["고대"],"round_available":false},{"rank":6,"name":"유령 용","grade":"전설","pct":4.8,"tags":["고대"],"round_available":false},{"rank":7,"name":"그림자 거미","grade":"전설","pct":4.7,"tags":["고대"],"round_available":false},{"rank":8,"name":"죽음","grade":"신화","pct":4.3,"tags":[],"round_available":true,"dup":true},{"rank":9,"name":"망령 군마","grade":"전설","pct":4.1,"tags":["고대"],"round_available":false},{"rank":10,"name":"두 갈래 뿔","grade":"전설","pct":2.7,"tags":[],"round_available":true}],"merged":[{"name":"눈부신 잔영","grade":"전설","pct":42.7,"tags":[],"entries":2},{"name":"죽음","grade":"신화","pct":17.2,"tags":[],"entries":2},{"name":"돌비늘 독사","grade":"전설","pct":5.7,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":5.7,"tags":["고대"],"entries":1},{"name":"유령 용","grade":"전설","pct":4.8,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":4.7,"tags":["고대"],"entries":1},{"name":"망령 군마","grade":"전설","pct":4.1,"tags":["고대"],"entries":1},{"name":"두 갈래 뿔","grade":"전설","pct":2.7,"tags":[],"entries":1}]},"armor":{"top":[{"rank":1,"name":"작열하는 각인","grade":"전설","pct":69.9,"tags":[],"round_available":false},{"rank":2,"name":"열의+","grade":"전설","pct":51.5,"tags":["원형"],"round_available":true},{"rank":3,"name":"무너진 경계","grade":"전설","pct":37.7,"tags":[],"round_available":true},{"rank":4,"name":"첫 번째 서약","grade":"전설","pct":37.0,"tags":[],"round_available":true},{"rank":5,"name":"위엄","grade":"전설","pct":31.1,"tags":[],"round_available":true},{"rank":6,"name":"용 사냥꾼","grade":"신화","pct":22.8,"tags":[],"round_available":true},{"rank":7,"name":"서광","grade":"전설","pct":11.1,"tags":[],"round_available":true},{"rank":8,"name":"이면","grade":"전설","pct":10.8,"tags":["고대"],"round_available":false},{"rank":9,"name":"사슬로 묶은 법전","grade":"신화","pct":10.6,"tags":[],"round_available":true},{"rank":10,"name":"공허","grade":"전설","pct":9.9,"tags":[],"round_available":true}],"merged":[{"name":"작열하는 각인","grade":"전설","pct":69.9,"tags":[],"entries":1},{"name":"열의+","grade":"전설","pct":51.5,"tags":["원형"],"entries":1},{"name":"무너진 경계","grade":"전설","pct":37.7,"tags":[],"entries":1},{"name":"첫 번째 서약","grade":"전설","pct":37.0,"tags":[],"entries":1},{"name":"위엄","grade":"전설","pct":31.1,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":22.8,"tags":[],"entries":1},{"name":"서광","grade":"전설","pct":11.1,"tags":[],"entries":1},{"name":"이면","grade":"전설","pct":10.8,"tags":["고대"],"entries":1},{"name":"사슬로 묶은 법전","grade":"신화","pct":10.6,"tags":[],"entries":1},{"name":"공허","grade":"전설","pct":9.9,"tags":[],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"용기+","grade":"전설","pct":85.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"지진+","grade":"전설","pct":70.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"끝없는 공세","grade":"전설","pct":59.2,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"돌파+","grade":"전설","pct":21.6,"tags":["원형"],"round_available":true},{"rank":5,"name":"격돌+","grade":"전설","pct":20.5,"tags":["원형"],"round_available":true},{"rank":6,"name":"끝없는 공세","grade":"전설","pct":17.5,"tags":["신규"],"round_available":false,"dup":true},{"rank":7,"name":"용기+","grade":"전설","pct":8.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"지진+","grade":"전설","pct":3.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":9,"name":"헌신+","grade":"전설","pct":2.5,"tags":["원형"],"round_available":true},{"rank":10,"name":"명예+","grade":"전설","pct":2.0,"tags":["원형"],"round_available":true}],"merged":[{"name":"용기+","grade":"전설","pct":93.7,"tags":["원형"],"entries":2},{"name":"끝없는 공세","grade":"전설","pct":76.7,"tags":["신규"],"entries":2},{"name":"지진+","grade":"전설","pct":74.1,"tags":["원형"],"entries":2},{"name":"돌파+","grade":"전설","pct":21.6,"tags":["원형"],"entries":1},{"name":"격돌+","grade":"전설","pct":20.5,"tags":["원형"],"entries":1},{"name":"헌신+","grade":"전설","pct":2.5,"tags":["원형"],"entries":1},{"name":"명예+","grade":"전설","pct":2.0,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"백금 천칭","grade":"전설","pct":64.5,"tags":[],"round_available":true},{"rank":2,"name":"영원한 밤","grade":"전설","pct":6.3,"tags":[],"round_available":true},{"rank":3,"name":"다섯 번째 계절","grade":"전설","pct":3.8,"tags":["고대"],"round_available":false},{"rank":4,"name":"과격한 각인","grade":"전설","pct":3.7,"tags":["고대"],"round_available":false},{"rank":5,"name":"위대함","grade":"전설","pct":3.4,"tags":[],"round_available":true},{"rank":6,"name":"초월","grade":"전설","pct":2.7,"tags":[],"round_available":true},{"rank":7,"name":"빛바랜 별","grade":"전설","pct":2.5,"tags":[],"round_available":true},{"rank":8,"name":"간교한 각인","grade":"전설","pct":2.2,"tags":["고대"],"round_available":false},{"rank":9,"name":"흉포한 각인","grade":"전설","pct":2.2,"tags":["고대"],"round_available":false},{"rank":10,"name":"변덕스러운 각인","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false}],"merged":[{"name":"백금 천칭","grade":"전설","pct":64.5,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":6.3,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":3.8,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":3.7,"tags":["고대"],"entries":1},{"name":"위대함","grade":"전설","pct":3.4,"tags":[],"entries":1},{"name":"초월","grade":"전설","pct":2.7,"tags":[],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":2.5,"tags":[],"entries":1},{"name":"간교한 각인","grade":"전설","pct":2.2,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":2.2,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":1.8,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"끝없는 공세","pct":59.2,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":76.7,"entries":2,"skill":"찌르기"},"new_s3_skills":[{"name":"철벽의 의지"},{"name":"사자자리의 축복"}],"new_s3_skills_desc":"철벽의 의지는 피격마다 방어력과 체력 회복을 쌓고(최대 20중첩), 사자자리의 축복은 강화 휩쓸기로 공격력·강타 피해를 올립니다.","patch_note":{"12_17":"수치 조정은 없습니다. 결의·격돌 룬을 낀 휩쓸기에 방해 태그가 붙었고(강타·보조 → 강타·보조·방해), 기사단 소집의 추가 공격이 룬의 궁극기 피해 증가를 받도록 수정됐습니다.","12_23":"기사단 소집 대미지가 156% 늘고 나머지 액티브·패시브 스킬은 5% 늘었습니다. 넥슨은 전투 편의성 개선도 이어서 하겠다고 했습니다."},"skill_remodel":{"code":"156","text":"개조 156(대안 135),","confidence":"보통","status":"검증"},"engraving":{"text":"강타 > 보조 > 연타.","confidence":"보통","status":"검증","s2_tags":["강타","보조","연타"],"cheatsheet_1005":[{"name":"돌파 · 용기 · 지진","engrave":"세공 강타 › 보조 › 연타","mod":"개조 156","note":"어비스·기갱 정배 — 시즌 스킬(소집명령)이 궁극기 취급이라 6 개조 · 135와 같거나 더 좋을 때도"},{"name":"돌파 · 용기 · 지진","engrave":"세공 강타 › 보조 › 연타","mod":"개조 135","note":"09.07 기본 개조 · 정리 제보 3줄: 강타·보조·연타"},{"name":"돌파 · 용기 · 격돌","engrave":"세공 강타 › 보조 › 연타","mod":"개조 156","note":"어비스·나이트메어 드릴 — 지진 대신 격돌로 브레이크 딜 압축 (제보 2건) · 1:1이면 지진으로 몹을 몰 필요가 없어 딜이 조금 더 높은 격돌"}]},"stats":{"text":"추가타 7000~ · 치명 9000~ · 빠른 스킬 5000.","confidence":"보통","status":"검증","s2":["치명타 8000 이상","빠른스킬 4800~5000","추가타 3000 전후","강타는 남는 스탯에 투자(여유 스탯)"],"cheatsheet_1005":["추가타 7000~ · 치명타 9000~(최대) · 빠른 스킬 5000"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["시츄(치명타+추가타) 또는 치마곰/라쿤(치명타+연타)","노르웨이 숲 고양이(치명타+연타)","치명타+강타 조합 펫도 활용 가능"]},"cycle":{"one_liner":"4스 끄고 오토, 1스는 쿨마다 직접.","confidence":"미확인","status":"참고(미확인)","s2":["⚠️ 시즌2 재검증 필요: 서약(기사단의 서약) 켜짐 시 [4-평-3-1] 반복(방패 빛날 때 평-3으로 4스 빠르게 굴리기), 안 켜졌으면 [5-평-3-1] 또는 1-평 섞기","명예 게이지를 채워 서약을 자주 발동시키는 게 핵심 - 서약 지속 중 4스 5~6회가 목표","돌파 135(지진 강화) / 156(기사단 소집) / 145(격돌) 세팅별로 갈릴 수 있음"],"cheatsheet_combos_1005":[{"when":"10월 운용","combo":"4 스는 불이 들어왔을 때만","note":"나머지는 일반 운용과 같음","by":"라사/만둣국"},{"when":"10월 오토","combo":"1 · 2 · 3 · 5 켜고 4 스 끄기 + 1 스는 쿨마다 직접 1 1 1 1","note":"오토는 1스를 뒤로 미룸 · 4스는 선후 딜레이가 길어 입장 때 54로 서약 스택 채울 때만","by":"메이븐/쌀먹두가좌"},{"when":"10월 수동","combo":"1 스 말고는 스킬 사이에 방패 강타(잔영) 넣기","note":"DPS가 조금 오름 — 방패 강타 모션 보면서 도는 대로","by":"메이븐/쌀먹두가좌"},{"when":"10월 오토 (정리)","combo":"빨강 어시스트에서 4 스 끄기","note":"09.07 제보와 같은 방향 (4스 제외)","by":"라사/뽀당이 (정리)"},{"when":"10월 운용","combo":"기사단 스킬은 1번 스킬로","note":"원문 그대로 — 스킬 사용 속도 증가로 딜이 더 오른다는 제보","by":"익명"}]},"artifact":{"text":"확인 중","confidence":null,"status":"확인 중"},"alternative":"풀오토 공허 기사 세팅이 공유됨.","source_url":["https://erinn.kr/runes?job=기사","https://mabinogimobile.nipponhashi.com/ko/meta/knight/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"개조 156 · 엠블럼은 1스 몰빵이 아니면 초월·영원한 밤(제보) — 채용률 1위는 백금 천칭","skills_1_6":["찌르기","파쇄","방패 돌격","휩쓸기","사기 진작","기사단 소집"],"mods":"156|135|156","sg":"강타 연타 보조 강타 연타 보조 강타 연타 보조","glance_1005":{"장신구":[["돌파","96.4%"],["지진","96.1%"],["용기","95.9%"]],"방어구":[["작열","81.1%"],["열의","67.3%"],["첫 번째 서약","55.8%"],["무너진 경계","46.7%"],["위엄","37.0%"]],"무기":[["눈부신 잔영","78.7%"]],"엠블럼":[["백금 천칭","69.9%"]]},"glance_extra_1005":{},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"돌파","pct":"96.4%"},{"name":"지진","pct":"96.1%"},{"name":"용기","pct":"95.9%"}],"무기":[{"group":"무기"},{"name":"눈부신 잔영","pct":"78.7%"},{"name":"두 갈래 뿔","pct":"10.0%"}],"엠블럼":[{"group":"엠블럼"},{"name":"백금 천칭","pct":"69.9%"},{"name":"영원한 밤","pct":"15.6%"}],"방어구":[{"group":"방어구"},{"name":"첫 번째 서약","pct":"55.8%"},{"name":"무너진 경계","pct":"46.7%"},{"name":"금 간 봉인","pct":"30.3%"},{"name":"작열","pct":"81.1%"},{"name":"열의","pct":"67.3%"},{"name":"위엄","pct":"37.0%"},{"name":"서광","pct":"28.7%"},{"name":"공허","pct":"24.0%"},{"name":"승전","pct":"22.9%"},{"name":"용 사냥꾼","pct":"12.1%"},{"name":"사슬로 묶은 법전","pct":"10.3%"}]},"sets":[{"name":"돌파 · 용기 · 지진","mod":"개조 156","sg":"강타 연타 보조","engrave":"세공 강타 › 보조 › 연타","note":"어비스·기갱 정배 — 시즌 스킬(소집명령)이 궁극기 취급이라 6 개조 · 135와 같거나 더 좋을 때도","by":"메이븐/쌀먹두가좌 · 익명"},{"name":"돌파 · 용기 · 지진","mod":"개조 135","sg":"강타 연타 보조","engrave":"세공 강타 › 보조 › 연타","note":"09.07 기본 개조 · 정리 제보 3줄: 강타·보조·연타","by":"라사/뽀당이 (정리)"},{"name":"돌파 · 용기 · 격돌","mod":"개조 156","sg":"강타 연타 보조","engrave":"세공 강타 › 보조 › 연타","note":"어비스·나이트메어 드릴 — 지진 대신 격돌로 브레이크 딜 압축 (제보 2건) · 1:1이면 지진으로 몹을 몰 필요가 없어 딜이 조금 더 높은 격돌","by":"라사/뽀당이 (정리) · 라사/만둣국"}],"content_sets":[{"ct":"어비스·기갱·드릴 (저점 보장 · 2침식)","we":"무기 눈부신 잔영 · 엠블럼 영원한 밤 / 초월","armor":["작열","위엄","첫 번째 서약","무너진 경계","금 간 봉인"],"note":"기사는 잔영 딜 비중이 커서 백금 천칭은 죽음+1스 몰빵·찌르기 위주일 때만 효율 · 서약은 브레이크 때 밤축·기사단의 서약을 맞추려고 필수(안 넣는 유저도 있음) · 작열은 2초월 우선(라사/만둣국)","by":"메이븐/쌀먹두가좌 · 라사/만둣국"},{"ct":"어비스·기갱 (쿨 관리 · 빠른 브레이크)","we":"무기 눈부신 잔영 · 엠블럼 영원한 밤 / 초월","armor":["작열","위엄","첫 번째 서약","무너진 경계","공허"],"note":"경계 자리는 스탯에 따라 금 간 봉인도 — 보통 경계가 좋음 · 열의가 빠진 건 1스만 계속 찌를 상황이 드물어서","by":"메이븐/쌀먹두가좌"}],"combos":[{"old":false,"when":"10월 운용","combo":"4 스는 불이 들어왔을 때만","note":"나머지는 일반 운용과 같음","by":"라사/만둣국"},{"old":false,"when":"10월 오토","combo":"1 · 2 · 3 · 5 켜고 4 스 끄기 + 1 스는 쿨마다 직접 1 1 1 1","note":"오토는 1스를 뒤로 미룸 · 4스는 선후 딜레이가 길어 입장 때 54로 서약 스택 채울 때만","by":"메이븐/쌀먹두가좌"},{"old":false,"when":"10월 수동","combo":"1 스 말고는 스킬 사이에 방패 강타(잔영) 넣기","note":"DPS가 조금 오름 — 방패 강타 모션 보면서 도는 대로","by":"메이븐/쌀먹두가좌"},{"old":false,"when":"10월 오토 (정리)","combo":"빨강 어시스트에서 4 스 끄기","note":"09.07 제보와 같은 방향 (4스 제외)","by":"라사/뽀당이 (정리)"},{"old":false,"when":"10월 운용","combo":"기사단 스킬은 1번 스킬로","note":"원문 그대로 — 스킬 사용 속도 증가로 딜이 더 오른다는 제보","by":"익명"},{"old":true,"when":"09.07 오토","combo":"오토 활성화 (스킬 1 · 2 · 3 · 5 , 4 스 제외)","note":"4스 제외 여부는 제보가 갈림 — '4스 끄고 오토' vs '4번도 활성화해야 함' · '1·3·5만 오토' 전언도 있음","by":""},{"old":true,"when":"09.07 수동","combo":"5 3 3 2 2 1 → 5 1 1 2 3 → 5 2 3 1 1 5","note":"제보자 본인이 수동 시 DPS가 더 떨어져 오토 권장 · 4스가 카운터 변동형이라 정형 콤보 없음(제보)","by":""}],"stat_goal":[{"text":"추가타 7000~ · 치명타 9000~(최대) · 빠른 스킬 5000","by":["라사/뽀당이 (정리)"]}],"tips":[{"text":"신화 룬은 용 사냥꾼·유폐된 어둠·사슬로 묶은 법전 정도 — 채용하면 4빛을 맞추려고 2침식 영원한 밤 조합은 못 씀","by":["메이븐/쌀먹두가좌"]},{"text":"궁극기는 어비스 중보·보스방 입장 브레이크용 외에는 쓸 일이 거의 없음","by":["메이븐/쌀먹두가좌"]}],"vs_reports":[{"text":"엠블럼 1위 백금 천칭 69.9% — 제보: 죽음+1스 몰빵·찌르기 위주가 아니면 초월·영원한 밤 침식 세팅이 무난 (영원한 밤 제보 2건)","by":[]},{"text":"방어구 3위 첫 번째 서약(55.8%)이 정리 제보에는 없다 — 다른 제보는 서약 필수","by":[]}],"diff_note":"엠블럼 1위 백금 천칭 69.9% — 제보: 죽음+1스 몰빵·찌르기 위주가 아니면 초월·영원한 밤 침식 세팅이 무난 (영원한 밤 제보 2건)","need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"용기","v":93.7,"d":0.1,"new":false},{"r":"끝없는 공세","v":76.7,"d":24.7,"new":false},{"r":"지진","v":74.1,"d":-12.9,"new":false}],"방어구":[{"r":"작열","v":71.5,"d":-7.1,"new":false},{"r":"열의","v":51.8,"d":-11.8,"new":false},{"r":"무너진 경계","v":37.7,"d":-9.6,"new":false},{"r":"첫 번째 서약","v":37.2,"d":-12.3,"new":false},{"r":"위엄","v":31.2,"d":-5.8,"new":false}],"무기":[{"r":"눈부신 잔영","v":42.7,"d":-14.1,"new":false},{"r":"죽음","v":17.2,"d":-1.5,"new":false}],"엠블럼":[{"r":"백금 천칭","v":65.7,"d":-9.3,"new":false},{"r":"영원한 밤","v":6.3,"d":0.3,"new":false}]},"line":"용기 · 끝없는 공세 · 지진 — 굳힘 (3·4위 차이 51.3%p)"},"card_digest":{"combo":"오토 1·2·3·5 켜고 4스 끄기, 1스는 쿨마다 · 4스는 불 들어왔을 때만","content":"돌파·용기·지진 개조 156(대안 135) · 어비스·기갱 정배","pet":"확인 중 (시즌2: 시츄·고양이·라쿤/치마곰)","patch":{"12_23":"기사단 소집 +156%, 나머지 스킬 +5%","12_17":"수치 조정 없음 · 결의·격돌 휩쓸기에 방해 태그, 소집 추가 공격에 궁극기 피해 적용"}}},"궁수":{"job":"궁수","slug":"archer","role":"딜러","confidence":"보통","tags":["경갑","연타강화"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":45.8,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":19.4,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"바위 칼날","grade":"전설","pct":7.4,"tags":[],"round_available":true},{"rank":4,"name":"망령 군마","grade":"전설","pct":6.5,"tags":["고대"],"round_available":false},{"rank":5,"name":"타오르는 영광","grade":"전설","pct":5.4,"tags":[],"round_available":true},{"rank":6,"name":"유령 용","grade":"전설","pct":3.3,"tags":["고대"],"round_available":false},{"rank":7,"name":"부식","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false},{"rank":8,"name":"그림자 거미","grade":"전설","pct":1.2,"tags":["고대"],"round_available":false},{"rank":9,"name":"비틀린 송곳니","grade":"전설","pct":1.2,"tags":["고대"],"round_available":false},{"rank":10,"name":"돌비늘 독사","grade":"전설","pct":1.1,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":65.2,"tags":[],"entries":2},{"name":"바위 칼날","grade":"전설","pct":7.4,"tags":[],"entries":1},{"name":"망령 군마","grade":"전설","pct":6.5,"tags":["고대"],"entries":1},{"name":"타오르는 영광","grade":"전설","pct":5.4,"tags":[],"entries":1},{"name":"유령 용","grade":"전설","pct":3.3,"tags":["고대"],"entries":1},{"name":"부식","grade":"전설","pct":1.8,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":1.2,"tags":["고대"],"entries":1},{"name":"비틀린 송곳니","grade":"전설","pct":1.2,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":1.1,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"무너진 경계","grade":"전설","pct":72.1,"tags":[],"round_available":true},{"rank":2,"name":"교차하는 사슬","grade":"전설","pct":54.5,"tags":[],"round_available":true},{"rank":3,"name":"금 간 봉인","grade":"전설","pct":40.7,"tags":[],"round_available":true},{"rank":4,"name":"빛살+","grade":"전설","pct":31.8,"tags":["원형"],"round_available":true},{"rank":5,"name":"용 사냥꾼","grade":"신화","pct":25.0,"tags":[],"round_available":true},{"rank":6,"name":"작열하는 각인","grade":"전설","pct":21.5,"tags":[],"round_available":false},{"rank":7,"name":"뼈 인장","grade":"전설","pct":15.5,"tags":[],"round_available":true},{"rank":8,"name":"전령","grade":"전설","pct":14.5,"tags":["고대"],"round_available":false},{"rank":9,"name":"이면","grade":"전설","pct":11.9,"tags":["고대"],"round_available":false},{"rank":10,"name":"승전","grade":"전설","pct":9.3,"tags":[],"round_available":true}],"merged":[{"name":"무너진 경계","grade":"전설","pct":72.1,"tags":[],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":54.5,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":40.7,"tags":[],"entries":1},{"name":"빛살+","grade":"전설","pct":31.8,"tags":["원형"],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":25.0,"tags":[],"entries":1},{"name":"작열하는 각인","grade":"전설","pct":21.5,"tags":[],"entries":1},{"name":"뼈 인장","grade":"전설","pct":15.5,"tags":[],"entries":1},{"name":"전령","grade":"전설","pct":14.5,"tags":["고대"],"entries":1},{"name":"이면","grade":"전설","pct":11.9,"tags":["고대"],"entries":1},{"name":"승전","grade":"전설","pct":9.3,"tags":[],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"매+","grade":"전설","pct":85.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"닻+","grade":"전설","pct":67.5,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"잔상","grade":"전설","pct":66.3,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"몰아침+","grade":"전설","pct":40.6,"tags":["원형"],"round_available":true},{"rank":5,"name":"닻+","grade":"전설","pct":10.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":6,"name":"매+","grade":"전설","pct":9.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":7,"name":"잔상","grade":"전설","pct":5.8,"tags":["신규"],"round_available":false,"dup":true},{"rank":8,"name":"나선+","grade":"전설","pct":4.0,"tags":["원형"],"round_available":true},{"rank":9,"name":"날렵함+","grade":"전설","pct":3.9,"tags":["원형"],"round_available":true},{"rank":10,"name":"치명적인 각인+","grade":"전설","pct":1.3,"tags":["원형"],"round_available":true}],"merged":[{"name":"매+","grade":"전설","pct":94.6,"tags":["원형"],"entries":2},{"name":"닻+","grade":"전설","pct":77.8,"tags":["원형"],"entries":2},{"name":"잔상","grade":"전설","pct":72.1,"tags":["신규"],"entries":2},{"name":"몰아침+","grade":"전설","pct":40.6,"tags":["원형"],"entries":1},{"name":"나선+","grade":"전설","pct":4.0,"tags":["원형"],"entries":1},{"name":"날렵함+","grade":"전설","pct":3.9,"tags":["원형"],"entries":1},{"name":"치명적인 각인+","grade":"전설","pct":1.3,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"해방","grade":"전설","pct":46.3,"tags":[],"round_available":true},{"rank":2,"name":"영원한 밤","grade":"전설","pct":25.2,"tags":[],"round_available":true},{"rank":3,"name":"고결함","grade":"전설","pct":7.2,"tags":[],"round_available":true},{"rank":4,"name":"빛바랜 별","grade":"전설","pct":4.7,"tags":[],"round_available":true},{"rank":5,"name":"다섯 번째 계절","grade":"전설","pct":4.4,"tags":["고대"],"round_available":false},{"rank":6,"name":"과격한 각인","grade":"전설","pct":2.5,"tags":["고대"],"round_available":false},{"rank":7,"name":"변덕스러운 각인","grade":"전설","pct":2.4,"tags":["고대"],"round_available":false},{"rank":8,"name":"간교한 각인","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false},{"rank":9,"name":"축복받은 각인","grade":"전설","pct":1.6,"tags":["고대"],"round_available":false},{"rank":10,"name":"결의에 찬 각인","grade":"전설","pct":1.4,"tags":["고대"],"round_available":false}],"merged":[{"name":"해방","grade":"전설","pct":46.3,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":25.2,"tags":[],"entries":1},{"name":"고결함","grade":"전설","pct":7.2,"tags":[],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":4.7,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":4.4,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":2.5,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.4,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":1.8,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":1.6,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":1.4,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"잔상","pct":66.3,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":72.1,"entries":2,"skill":"사이드 스텝"},"new_s3_skills":[{"name":"떨쳐내기"},{"name":"사수자리"}],"new_s3_skills_desc":"떨쳐내기는 이동 중 급소 회피와 피해 감소를 주고, 사수자리는 작열의 궤적 동안 별빛 화살을 장전했다가 종료 후 첫 공격에 일제히 쏩니다.","patch_note":{"12_17":"약점 관통의 발동 확률과 피해 증가량이 30%→25%(약점 관통+의 약화 수치 1.2%→1%), 순풍의 연타 피해 증가량이 6%→5%로 내려갔습니다. 그림자 사격의 그림자 화살에도 약점 관통이 적용됩니다.","12_23":null},"skill_remodel":{"code":"156","text":"개조 156,","confidence":"높음","status":"검증"},"engraving":{"text":"연타 > 강타 > 방해.","confidence":"높음","status":"검증","s2_tags":["연타","방해","강타"],"cheatsheet_1005":[{"name":"닻 · 매 · 몰아침","engrave":"세공 연타 › 강타 › 방해","mod":"개조 156","note":"어비스·레이드·기갱 기본 — 몰아침 리메이크(최종 피해 20%)로 딜 압축 · 2줄은 연타·강타 추천"},{"name":"닻 · 매 · 나선","engrave":"세공 연타 › 방해","mod":"개조 156","note":"오토 — 설정에서 2스 끄기 · 어비스 뺑이도 나선"},{"name":"닻 · 재빠른 · 나선","engrave":"세공 연타 › 방해","mod":"개조 156","note":"일반 사냥(사냥터·던전·알바)"}]},"stats":{"text":"추가타 7000↑ · 연타 4000 · 빠스 4000 · 브레이크 4000↑(기갱은 브레이크 5000+).","confidence":"보통","status":"검증","s2":["치명타 8000 이상","추가타 6000~7000","연타 5000"],"cheatsheet_1005":["치명타 7000↑ · 추가타 7000↑ · 연타 4000 · 빠른 스킬 4000 · 브레이크 4000↑ (기갱 위주면 연타 버리고 브레이크 5000+)","추가타 8000~8500 · 치명타 7000 · 브레이크 5000 · 빠른 스킬 4000~5000 — 추가타 → 브레이크 → 치명타 순으로 맞추기"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["시츄(치명타+추가타)","노르웨이 숲 고양이(치명타+강타)","라쿤/치마곰(치명타+연타)"]},"cycle":{"one_liner":"확인 중","confidence":null,"status":"확인 중","s2":["📌 기본 사이클\n541310 → 51310\n반복","📌 궁극기 사이클\n564 → 110 → 110 → 510\n→ 54 → 110 → 110 → 510","📌 바람결 0 시작\n564 → 110 → 110 → 510 → 110 ...","📌 바람결이 남아있거나 풀게이지\n654 → 131 → 510 → 110 ...","상황(적 위치·패턴·바람결 잔량)에 따라 1·2·3스킬을 유동적으로 섞어 쓰며, 기본 골격은 위 사이클을 유지"],"cheatsheet_combos_1005":[{"when":"10월 브레이크 사이클","combo":"6 (궁) → 브레이크 뒤 5 2 4 (버프) → 1 1 평 → 1 1 평 → 1 1 평","note":"궁 모션이 끝난 뒤 브레이크가 걸리게 · 평 = 다발","by":"익명"},{"when":"10월 몰매닻","combo":"5 2 4 → 1 3 1 평 → 1 5 1 평 → 1 3 1 평","note":"시즌 스킬로 바람결이 수시로 재충전 → 유동적으로","by":"메이븐/서툰사수"},{"when":"10월 궁 사이클","combo":"6 5 2 4 → 1 1 평 → 5 1 평 → 1 3 1 평 → 1 1 평","note":"","by":"메이븐/서툰사수"},{"when":"10월 정리","combo":"5 2 4 1 3 1 0 5 1 3 1 0 / 6 5 2 4 1 1 평 1 1 평 5 1 1 평 1 1 평 / 5 4 1 1 평 5 1 3 1 평 1","note":"0 = 평타(다발)","by":"라사/뽀당이 (정리)"}]},"artifact":{"text":"가속가속지혜조화분쇄 / 궁극궁극지혜조화분쇄 / 영웅질풍기교조화분쇄를 상황별로.","confidence":"보통","status":"검증"},"alternative":"1침식: 타영 + 빛살 작열 열의 무경 교차.","source_url":["https://erinn.kr/runes?job=궁수","https://mabinogimobile.nipponhashi.com/ko/meta/archer/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"닻·매·몰아침 + 교차하는 사슬·무너진 경계 고정 · 빛살은 일반 사냥까지 넓게(제보 2건)","skills_1_6":["애로우 리볼버","매그넘 샷","사이드 스텝","호크 샷","이스케이프 스텝","작열의 궤적"],"mods":"156|156|156","sg":"강타 연타 방해 연타 방해 연타 방해","glance_1005":{"장신구":[["닻","98.4%"],["매","90.6%"],["몰아침","82.6%"]],"방어구":[["무너진 경계","86.1%"],["교차하는 사슬","69.0%"],["빛살","47.5%"],["금 간 봉인","45.5%"],["승전","30.5%"]],"무기":[["바위 칼날","46.7%"],["타오르는 영광","31.2%"]],"엠블럼":[["영원한 밤","47.5%"],["해방","37.8%"]]},"glance_extra_1005":{"무기":["신화 죽음 15.6%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"닻","pct":"98.4%"},{"name":"매","pct":"90.6%"},{"name":"몰아침","pct":"82.6%"},{"name":"나선","pct":"11.9%"},{"name":"날렵함","pct":"11.9%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"46.7%"},{"name":"타오르는 영광","pct":"31.2%"},{"name":"죽음","pct":"15.6%"}],"엠블럼":[{"group":"엠블럼"},{"name":"영원한 밤","pct":"47.5%"},{"name":"해방","pct":"37.8%"}],"방어구":[{"group":"방어구"},{"name":"교차하는 사슬","pct":"69.0%"},{"name":"무너진 경계","pct":"86.1%"},{"name":"금 간 봉인","pct":"45.5%"},{"name":"별바라기","pct":"27.3%"},{"name":"빛살","pct":"47.5%"},{"name":"승전","pct":"30.5%"},{"name":"용 사냥꾼","pct":"11.6%"}]},"sets":[{"name":"닻 · 매 · 몰아침","mod":"개조 156","sg":"강타 연타 방해","engrave":"세공 연타 › 강타 › 방해","note":"어비스·레이드·기갱 기본 — 몰아침 리메이크(최종 피해 20%)로 딜 압축 · 2줄은 연타·강타 추천","by":"메이븐/서툰사수 · 라사/뽀당이 (정리) · 익명"},{"name":"닻 · 매 · 나선","mod":"개조 156","sg":"연타 방해","engrave":"세공 연타 › 방해","note":"오토 — 설정에서 2스 끄기 · 어비스 뺑이도 나선","by":"메이븐/서툰사수 · 칼릭스/적궁"},{"name":"닻 · 재빠른 · 나선","mod":"개조 156","sg":"연타 방해","engrave":"세공 연타 › 방해","note":"일반 사냥(사냥터·던전·알바)","by":"메이븐/서툰사수"}],"content_sets":[{"ct":"일반 사냥","we":"무기 바위 칼날 · 엠블럼 영원한 밤","armor":["교차하는 사슬","무너진 경계","숲 길잡이","빛살"],"note":"교차·경계 고정, 나머지는 스탯·펫 따라","by":"메이븐/서툰사수"},{"ct":"어비스·레이드","we":"무기 타오르는 영광 · 엠블럼 고결함","armor":["교차하는 사슬","무너진 경계","용 사냥꾼","잿빛 장막","빛살"],"note":"","by":"메이븐/서툰사수"},{"ct":"기갱","we":"무기 두 갈래 뿔 · 엠블럼 빛바랜 별","armor":["교차하는 사슬","무너진 경계","잿빛 장막","아귀","빛살"],"note":"정리 제보도 기갱은 빛바랜 별 + 금 간 봉인 자리에 잿빛 장막","by":"메이븐/서툰사수 · 라사/뽀당이 (정리)"},{"ct":"브레이크 보스·드릴","we":"무기 타오르는 영광 · 엠블럼 해방","armor":["교차하는 사슬","무너진 경계","빛살","아귀","작열"],"note":"공허·열의도 후보 · 엠블럼은 고결함·빛바랜 별·영원한 밤도 / 드릴 24층: 어시스트 1만 켜기·밤의 축복 한 번 늦추고 출발·상급 치명타 비약+산성유탄","by":"알리사/무짱 · 라사/뽀당이 (정리) · 익명"},{"ct":"기갱","we":"무기 타오르는 영광 / 죽음 / 광채","armor":["교차하는 사슬","빛살","작열","무너진 경계","아귀"],"note":"기갱에서는 바위 칼날·금 간 봉인을 잘 안 씀 반론 위 기갱 제보(두 갈래 뿔·빛바랜 별·잿빛 장막)와 무기·방어구가 다름","by":"익명"}],"combos":[{"old":false,"when":"10월 브레이크 사이클","combo":"6 (궁) → 브레이크 뒤 5 2 4 (버프) → 1 1 평 → 1 1 평 → 1 1 평","note":"궁 모션이 끝난 뒤 브레이크가 걸리게 · 평 = 다발","by":"익명"},{"old":false,"when":"10월 몰매닻","combo":"5 2 4 → 1 3 1 평 → 1 5 1 평 → 1 3 1 평","note":"시즌 스킬로 바람결이 수시로 재충전 → 유동적으로","by":"메이븐/서툰사수"},{"old":false,"when":"10월 궁 사이클","combo":"6 5 2 4 → 1 1 평 → 5 1 평 → 1 3 1 평 → 1 1 평","note":"","by":"메이븐/서툰사수"},{"old":false,"when":"10월 정리","combo":"5 2 4 1 3 1 0 5 1 3 1 0 / 6 5 2 4 1 1 평 1 1 평 5 1 1 평 1 1 평 / 5 4 1 1 평 5 1 3 1 평 1","note":"0 = 평타(다발)","by":"라사/뽀당이 (정리)"},{"old":true,"when":"09.07 일반","combo":"5 2 4 1 3 1 → 다발 → 5 1 3 1 → 다발","note":"5·4 쿨 기다리며 1·평타, 2는 쿨마다 · '다발' = 평타(추가타) 표기","by":""},{"old":true,"when":"09.07 궁 사이클","combo":"6 5 2 4 1 평 → 1 1 평 → 5 1 평 → 1 1 평 반복","note":"","by":""},{"old":true,"when":"09.07 일반","combo":"5 2 4 1 3 1 → 다발 → 5 → 1 3 1 → 다발","note":"","by":""},{"old":true,"when":"09.07 일반","combo":"5 ( 2 ) 4 1 3 1 평 → 5 1 3 1 평","note":"두 사이클에 한 번 2스","by":""}],"stat_goal":[{"text":"치명타 7000↑ · 추가타 7000↑ · 연타 4000 · 빠른 스킬 4000 · 브레이크 4000↑ (기갱 위주면 연타 버리고 브레이크 5000+)","by":["메이븐/서툰사수"]},{"text":"추가타 8000~8500 · 치명타 7000 · 브레이크 5000 · 빠른 스킬 4000~5000 — 추가타 → 브레이크 → 치명타 순으로 맞추기","by":["라사/뽀당이 (정리)"]}],"tips":[{"text":"일반 던전·사냥터·어비스·레이드·드릴 모두 작열+빛살 필수","by":["익명"]}],"vs_reports":[{"text":"[반론] 반론 영상 댓글: 장신구 말고 방어구 세팅은 스탯·콘텐츠에 따라 갈려 부분적으로만 참고","by":[]},{"text":"엠블럼 1위는 영원한 밤 47.5% — 제보는 콘텐츠마다 고결함·빛바랜 별·해방, 영원한 밤은 일반 사냥 세팅에만","by":[]}],"diff_note":"엠블럼 1위는 영원한 밤 47.5% — 제보는 콘텐츠마다 고결함·빛바랜 별·해방, 영원한 밤은 일반 사냥 세팅에만","need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"매","v":94.6,"d":5.4,"new":false},{"r":"닻","v":77.8,"d":-11.7,"new":false},{"r":"잔상","v":72.1,"d":22.2,"new":false}],"방어구":[{"r":"무너진 경계","v":73.5,"d":-2.1,"new":false},{"r":"교차하는 사슬","v":54.7,"d":-4.5,"new":false},{"r":"금 간 봉인","v":40.7,"d":7.0,"new":false},{"r":"빛살","v":31.8,"d":-12.8,"new":false},{"r":"용 사냥꾼","v":25.8,"d":-0.4,"new":false}],"무기":[{"r":"죽음","v":65.2,"d":6.5,"new":false},{"r":"바위 칼날","v":8,"d":-1.6,"new":false}],"엠블럼":[{"r":"해방","v":46.5,"d":-1.9,"new":false},{"r":"영원한 밤","v":25.3,"d":-2.8,"new":false}]},"line":"매 · 닻 · 잔상 — 굳힘 (3·4위 차이 31.1%p)"},"card_digest":{"combo":"브레이크 6→5-2-4→1-1-평 · 몰매닻 5-2-4→1-3-1-평","content":"닻·매·몰아침 개조 156(어비스·레이드·기갱) / 닻·매·나선(오토)","pet":"확인 중 (시즌2: 시츄·고양이·라쿤/치마곰)","patch":{"12_17":"약점 관통 30→25%(약점 관통+ 1.2→1%)·순풍 연타 피해 6→5%·그림자 화살에도 약점 관통"}}},"석궁사수":{"job":"석궁사수","slug":"crossbow","role":"딜러","confidence":"보통","tags":["경갑","스킬위력"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":31.8,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":16.7,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"바위 칼날","grade":"전설","pct":14.1,"tags":[],"round_available":true},{"rank":4,"name":"망령 군마","grade":"전설","pct":11.1,"tags":["고대"],"round_available":false},{"rank":5,"name":"유령 용","grade":"전설","pct":7.0,"tags":["고대"],"round_available":false},{"rank":6,"name":"환영 까마귀","grade":"전설","pct":3.9,"tags":["고대"],"round_available":false},{"rank":7,"name":"부식","grade":"전설","pct":2.2,"tags":["고대"],"round_available":false},{"rank":8,"name":"무거운 일격","grade":"전설","pct":1.9,"tags":["고대"],"round_available":false},{"rank":9,"name":"돌비늘 독사","grade":"전설","pct":1.7,"tags":["고대"],"round_available":false},{"rank":10,"name":"핏빛 사냥개","grade":"전설","pct":1.5,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":48.5,"tags":[],"entries":2},{"name":"바위 칼날","grade":"전설","pct":14.1,"tags":[],"entries":1},{"name":"망령 군마","grade":"전설","pct":11.1,"tags":["고대"],"entries":1},{"name":"유령 용","grade":"전설","pct":7.0,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":3.9,"tags":["고대"],"entries":1},{"name":"부식","grade":"전설","pct":2.2,"tags":["고대"],"entries":1},{"name":"무거운 일격","grade":"전설","pct":1.9,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":1.7,"tags":["고대"],"entries":1},{"name":"핏빛 사냥개","grade":"전설","pct":1.5,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"무한한 탐욕","grade":"전설","pct":54.5,"tags":[],"round_available":true},{"rank":2,"name":"금 간 봉인","grade":"전설","pct":49.2,"tags":[],"round_available":true},{"rank":3,"name":"무너진 경계","grade":"전설","pct":47.1,"tags":[],"round_available":true},{"rank":4,"name":"용 사냥꾼","grade":"신화","pct":42.2,"tags":[],"round_available":true},{"rank":5,"name":"교차하는 사슬","grade":"전설","pct":35.0,"tags":[],"round_available":true},{"rank":6,"name":"계승자","grade":"전설","pct":15.4,"tags":[],"round_available":true},{"rank":7,"name":"이면","grade":"전설","pct":13.5,"tags":["고대"],"round_available":false},{"rank":8,"name":"네 갈래 창","grade":"전설","pct":13.3,"tags":["고대"],"round_available":false},{"rank":9,"name":"금지된 계약","grade":"전설","pct":11.9,"tags":["고대"],"round_available":false},{"rank":10,"name":"여름","grade":"전설","pct":11.6,"tags":["고대"],"round_available":false}],"merged":[{"name":"무한한 탐욕","grade":"전설","pct":54.5,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":49.2,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":47.1,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":42.2,"tags":[],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":35.0,"tags":[],"entries":1},{"name":"계승자","grade":"전설","pct":15.4,"tags":[],"entries":1},{"name":"이면","grade":"전설","pct":13.5,"tags":["고대"],"entries":1},{"name":"네 갈래 창","grade":"전설","pct":13.3,"tags":["고대"],"entries":1},{"name":"금지된 계약","grade":"전설","pct":11.9,"tags":["고대"],"entries":1},{"name":"여름","grade":"전설","pct":11.6,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"산탄+","grade":"전설","pct":88.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"고압","grade":"전설","pct":62.1,"tags":["신규"],"round_available":false,"dup":true},{"rank":3,"name":"꿰뚫음+","grade":"전설","pct":60.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":4,"name":"꿰뚫음+","grade":"전설","pct":27.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":5,"name":"화약+","grade":"전설","pct":24.5,"tags":["원형"],"round_available":true},{"rank":6,"name":"연쇄+","grade":"전설","pct":11.1,"tags":["원형"],"round_available":true},{"rank":7,"name":"반전+","grade":"전설","pct":8.3,"tags":["원형"],"round_available":true},{"rank":8,"name":"고압","grade":"전설","pct":5.4,"tags":["신규"],"round_available":false,"dup":true},{"rank":9,"name":"균열+","grade":"전설","pct":5.0,"tags":["원형"],"round_available":true},{"rank":10,"name":"산탄+","grade":"전설","pct":2.9,"tags":["원형"],"round_available":true,"dup":true}],"merged":[{"name":"산탄+","grade":"전설","pct":91.2,"tags":["원형"],"entries":2},{"name":"꿰뚫음+","grade":"전설","pct":87.7,"tags":["원형"],"entries":2},{"name":"고압","grade":"전설","pct":67.5,"tags":["신규"],"entries":2},{"name":"화약+","grade":"전설","pct":24.5,"tags":["원형"],"entries":1},{"name":"연쇄+","grade":"전설","pct":11.1,"tags":["원형"],"entries":1},{"name":"반전+","grade":"전설","pct":8.3,"tags":["원형"],"entries":1},{"name":"균열+","grade":"전설","pct":5.0,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"해방","grade":"전설","pct":51.1,"tags":[],"round_available":true},{"rank":2,"name":"영원한 밤","grade":"전설","pct":17.3,"tags":[],"round_available":true},{"rank":3,"name":"위대함","grade":"전설","pct":6.1,"tags":[],"round_available":true},{"rank":4,"name":"다섯 번째 계절","grade":"전설","pct":5.0,"tags":["고대"],"round_available":false},{"rank":5,"name":"빛바랜 별","grade":"전설","pct":3.8,"tags":[],"round_available":true},{"rank":6,"name":"과격한 각인","grade":"전설","pct":3.1,"tags":["고대"],"round_available":false},{"rank":7,"name":"축복받은 각인","grade":"전설","pct":2.8,"tags":["고대"],"round_available":false},{"rank":8,"name":"변덕스러운 각인","grade":"전설","pct":2.7,"tags":["고대"],"round_available":false},{"rank":9,"name":"간교한 각인","grade":"전설","pct":2.0,"tags":["고대"],"round_available":false},{"rank":10,"name":"결의에 찬 각인","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false}],"merged":[{"name":"해방","grade":"전설","pct":51.1,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":17.3,"tags":[],"entries":1},{"name":"위대함","grade":"전설","pct":6.1,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":5.0,"tags":["고대"],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":3.8,"tags":[],"entries":1},{"name":"과격한 각인","grade":"전설","pct":3.1,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":2.8,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.7,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":2.0,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":1.8,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"고압","pct":62.1,"rank":2,"grade":"전설","tags":["신규"],"merged_pct":67.5,"entries":2,"skill":"버스터 샷"},"new_s3_skills":[{"name":"퀵 실드"},{"name":"더블 배럴"}],"new_s3_skills_desc":"퀵 실드는 이동 효과가 있는 스킬 사용 시 짧은 보호막을 만들고, 더블 배럴은 드라이빙 포스 최대 중첩이 끝날 때 확률로 엑스트라 액션을 2번 부여하며 최종 피해를 올립니다(마도 저항 비례).","patch_note":{"12_17":"밸런스 조정이 없습니다.","12_23":null},"skill_remodel":{"code":"3·4","text":"개조 3·4 필수,","confidence":"보통","status":"검증"},"engraving":{"text":"원소 > 강타 ≥ 연타.","confidence":"보통","status":"검증","s2_tags":["원소","강타","연타"],"cheatsheet_1005":[{"name":"꿰뚫음 · 화약 · 산탄","engrave":"세공 원소 › 강타 › 연타","mod":"개조 34 + 1/2/6","note":"딜 고점 — 제보 4건 모두 · 3·4 필수, 나머지는 딜 차이 작음(제보) · 3이 1보다 낫다는 제보도 · 2줄작이면 1순위 원소·강타 / 2순위 원소·연타 / 3순위 원소·이동 쿨감(라사/클롭)"},{"name":"꿰뚫음 · 균열 · 반전","engrave":"세공 원소 › 강타 › 연타","mod":"개조 24 3/6","note":"오토 편의 (정리 제보) — \"쿨이 너무 부족하다\"는 반론도 있음"}]},"stats":{"text":"추가타 7000~ · 치명 9000~ · 스킬 위력 5000.","confidence":"보통","status":"검증","s2":[],"cheatsheet_1005":["추가타 7000~ · 치명타 9000~(최대) · 스킬 위력 5000"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":[]},"cycle":{"one_liner":"51 444 3(5) 1 2 반복, 궁: 6 444(5) 444 3(5) 1 2.","confidence":"미확인","status":"참고(미확인)","s2":["🎯 꿰화산 [146][범용성 246]\n시작 51 / 반복 444(5)132","🎯 꿰산반 [234]\n444(5)32 444(5) 112\n3스 쿨일시, 1,2 사용\n🎆궁: 444(5)444(5)32","🎯 꿰균반 [234]\n반복 4442(5)31, 모자랄 때 궁\n🎆궁: 444(5)2 444(5)2","🎯 꿰균산 [246 또는 234]\n반복 4442(5)31 산탄 쿨 돌시 53(4)1\n또는 4442(5)(2)313 4442(5)(2)113\n\n-어비스 추천 딜싸-\nYES 프록: 444 252 31 52 3(4)1 444 25 31 442 궁\nNO 프록: 444 2 31 52 31 444 2 = 31로 탄 채우고 균열 궁\n🎆궁: 444252 44425 31 52","🎯 꿰화균 [-]\n반복 4442(5)131, 모자라면 4스 2번","🎯 꿰화반 [146 또는 134]\n1 444(5) 32 444(5) 13 반복\n3스 쿨일시, 1,2 사용"],"cheatsheet_combos_1005":[{"when":"10월 꿰화산","combo":"5 1 → 4 4 4 3 ( 5 ) 2 1 반복 → 궁 뒤 4 4 4 ( 5 ) 4 4 4 3 ( 5 ) 2 1 반복","note":"(5) = 포츈볼트가 터졌을 때","by":"던컨/겨울"},{"when":"10월 꿰화산","combo":"5 - 1 - 4 4 4 ( 5 )- 3 - 2 - 1 - 4 4 4 ( 5 ) 반복 → 궁 뒤 4 4 4 ( 5 )","note":"","by":"라사/하느"},{"when":"10월 꿰균반","combo":"오토","note":"","by":"라사/뽀당이 (정리)"}]},"artifact":{"text":"확인 중","confidence":null,"status":"확인 중"},"alternative":"지속딜: 죽음 영밤 계승자 금봉 적의 무탐 용사.","source_url":["https://erinn.kr/runes?job=석궁사수","https://mabinogimobile.nipponhashi.com/ko/meta/crossbow/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"꿰뚫음·화약·산탄, 개조 3·4 필수 · 오팔 세팅 또는 용 사냥꾼 세팅","skills_1_6":["버스터 샷","쇼크 익스플로전","슬라이딩 스텝","거스팅 볼트","스프레딩 볼트","헬 파이어"],"mods":"34126|2436","sg":"강타 연타 원소 강타 연타 원소","glance_1005":{"장신구":[["꿰뚫음","99.6%"],["산탄","86.9%"],["화약","76.4%"]],"방어구":[["무한한 탐욕","80.4%"],["무너진 경계","75.7%"],["금 간 봉인","71.5%"],["교차하는 사슬","50.6%"],["계승자","44.2%"]],"무기":[["바위 칼날","81.9%"]],"엠블럼":[["해방","41.3%"],["영원한 밤","36.3%"]]},"glance_extra_1005":{"무기":["신화 죽음 13.0%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"꿰뚫음","pct":"99.6%"},{"name":"산탄","pct":"86.9%"},{"name":"화약","pct":"76.4%"},{"name":"반전","pct":"21.6%"},{"name":"균열","pct":"13.9%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"81.9%"},{"name":"죽음","pct":"13.0%"}],"엠블럼":[{"group":"엠블럼"},{"name":"해방","pct":"41.3%"},{"name":"영원한 밤","pct":"36.3%"}],"방어구":[{"group":"방어구"},{"name":"교차하는 사슬","pct":"50.6%"},{"name":"첫 번째 서약","pct":"37.0%"},{"name":"무너진 경계","pct":"75.7%"},{"name":"금 간 봉인","pct":"71.5%"},{"name":"무한한 탐욕","pct":"80.4%"},{"name":"계승자","pct":"44.2%"},{"name":"오팔 성배","pct":"35.0%"},{"name":"승전","pct":"21.6%"},{"name":"용 사냥꾼","pct":"16.9%"}]},"sets":[{"name":"꿰뚫음 · 화약 · 산탄","mod":"개조 34 + 1/2/6","sg":"강타 연타 원소","engrave":"세공 원소 › 강타 › 연타","note":"딜 고점 — 제보 4건 모두 · 3·4 필수, 나머지는 딜 차이 작음(제보) · 3이 1보다 낫다는 제보도 · 2줄작이면 1순위 원소·강타 / 2순위 원소·연타 / 3순위 원소·이동 쿨감(라사/클롭)","by":"던컨/겨울 · 메이븐/선학동길냥이 · 라사/하느 · 라사/뽀당이 (정리) · 라사/클롭"},{"name":"꿰뚫음 · 균열 · 반전","mod":"개조 24 3/6","sg":"강타 연타 원소","engrave":"세공 원소 › 강타 › 연타","note":"오토 편의 (정리 제보) — \"쿨이 너무 부족하다\"는 반론도 있음","by":"라사/뽀당이 (정리) · 메이븐/선학동길냥이"}],"content_sets":[{"ct":"오팔 세팅","we":"무기 바위 칼날 · 엠블럼 해방","armor":["첫 번째 서약","계승자","오팔 성배","무너진 경계","무한한 탐욕"],"note":"","by":"라사/하느"},{"ct":"용 사냥꾼 세팅","we":"무기 바위 칼날 · 엠블럼 해방","armor":["교차하는 사슬","무너진 경계","무한한 탐욕","계승자","용 사냥꾼"],"note":"","by":"라사/하느"},{"ct":"어비스 (연타 강화)","we":"무기 바위 칼날 · 엠블럼 영원한 밤","armor":["금 간 봉인","첫 번째 서약","오팔 성배","계승자","무한한 탐욕"],"note":"별바라기·얼음 발톱·교차하는 사슬 세팅에서 오팔 세팅으로 바꾸고 DPS 약 15% 증가(제보자 측정) · 함선은 영원한 밤 > 해방, 보스방은 해방+무너진 경계+치명타 비약 고민 중","by":"메이븐/선학동길냥이"}],"combos":[{"old":false,"when":"10월 꿰화산","combo":"5 1 → 4 4 4 3 ( 5 ) 2 1 반복 → 궁 뒤 4 4 4 ( 5 ) 4 4 4 3 ( 5 ) 2 1 반복","note":"(5) = 포츈볼트가 터졌을 때","by":"던컨/겨울"},{"old":false,"when":"10월 꿰화산","combo":"5 - 1 - 4 4 4 ( 5 )- 3 - 2 - 1 - 4 4 4 ( 5 ) 반복 → 궁 뒤 4 4 4 ( 5 )","note":"","by":"라사/하느"},{"old":false,"when":"10월 꿰균반","combo":"오토","note":"","by":"라사/뽀당이 (정리)"},{"old":true,"when":"09.07 꿰뚫음·화약·산탄 기준","combo":"오프닝 궁 → 5 → 1 → 4 4 4 ( 5 ) → 4 4 4 → 3 → ( 5 ) → 1 → 2 → 4 4 4 반복","note":"","by":""}],"stat_goal":[{"text":"추가타 7000~ · 치명타 9000~(최대) · 스킬 위력 5000","by":["라사/뽀당이 (정리)"]}],"tips":[],"vs_reports":[],"diff_note":null,"need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"산탄","v":91.2,"d":0.5,"new":false},{"r":"꿰뚫음","v":87.7,"d":-8.7,"new":false},{"r":"고압","v":67.5,"d":19.4,"new":false}],"방어구":[{"r":"무한한 탐욕","v":54.8,"d":-11.3,"new":false},{"r":"금 간 봉인","v":49.2,"d":-4.5,"new":false},{"r":"무너진 경계","v":47.2,"d":-12.7,"new":false},{"r":"용 사냥꾼","v":43.6,"d":0.5,"new":false},{"r":"교차하는 사슬","v":35,"d":-10.6,"new":false}],"무기":[{"r":"죽음","v":48.5,"d":1.1,"new":false},{"r":"바위 칼날","v":15.4,"d":-7.0,"new":false}],"엠블럼":[{"r":"해방","v":51.6,"d":-0.3,"new":false},{"r":"영원한 밤","v":17.4,"d":-3.3,"new":false}]},"line":"산탄 · 꿰뚫음 · 고압 — 굳힘 (3·4위 차이 42.9%p)"},"card_digest":{"combo":"꿰화산 5-1→4-4-4-3→2-1 반복 · 궁 뒤 4-4-4→4-4-4-3→2-1 반복","content":"꿰뚫음·화약·산탄 개조 3·4 필수(딜 고점) / 꿰뚫음·균열·반전(오토)","pet":"확인 중 (시즌3 자료 없음)","patch":{"12_17":"밸런스 조정 없음"}}},"장궁병":{"job":"장궁병","slug":"longbow","role":"딜러","confidence":"높음","tags":["경갑","강타강화"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":35.1,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"바위 칼날","grade":"전설","pct":24.1,"tags":[],"round_available":true},{"rank":3,"name":"죽음","grade":"신화","pct":8.3,"tags":[],"round_available":true,"dup":true},{"rank":4,"name":"유령 용","grade":"전설","pct":6.7,"tags":["고대"],"round_available":false},{"rank":5,"name":"환영 까마귀","grade":"전설","pct":4.8,"tags":["고대"],"round_available":false},{"rank":6,"name":"타오르는 영광","grade":"전설","pct":4.7,"tags":[],"round_available":true},{"rank":7,"name":"망령 군마","grade":"전설","pct":3.9,"tags":["고대"],"round_available":false},{"rank":8,"name":"돌비늘 독사","grade":"전설","pct":2.8,"tags":["고대"],"round_available":false},{"rank":9,"name":"무거운 일격","grade":"전설","pct":1.4,"tags":["고대"],"round_available":false},{"rank":10,"name":"그림자 거미","grade":"전설","pct":1.3,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":43.4,"tags":[],"entries":2},{"name":"바위 칼날","grade":"전설","pct":24.1,"tags":[],"entries":1},{"name":"유령 용","grade":"전설","pct":6.7,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":4.8,"tags":["고대"],"entries":1},{"name":"타오르는 영광","grade":"전설","pct":4.7,"tags":[],"entries":1},{"name":"망령 군마","grade":"전설","pct":3.9,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":2.8,"tags":["고대"],"entries":1},{"name":"무거운 일격","grade":"전설","pct":1.4,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":1.3,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"뼈 인장","grade":"전설","pct":80.9,"tags":[],"round_available":true},{"rank":2,"name":"무너진 경계","grade":"전설","pct":65.4,"tags":[],"round_available":true},{"rank":3,"name":"첫 번째 서약","grade":"전설","pct":50.9,"tags":[],"round_available":true},{"rank":4,"name":"용 사냥꾼","grade":"신화","pct":36.9,"tags":[],"round_available":true},{"rank":5,"name":"금 간 봉인","grade":"전설","pct":31.5,"tags":[],"round_available":true},{"rank":6,"name":"계승자","grade":"전설","pct":20.7,"tags":[],"round_available":true},{"rank":7,"name":"오팔 성배","grade":"전설","pct":20.7,"tags":[],"round_available":false},{"rank":8,"name":"이면","grade":"전설","pct":12.0,"tags":["고대"],"round_available":false},{"rank":9,"name":"여름","grade":"전설","pct":10.5,"tags":["고대"],"round_available":false},{"rank":10,"name":"금지된 계약","grade":"전설","pct":10.3,"tags":["고대"],"round_available":false}],"merged":[{"name":"뼈 인장","grade":"전설","pct":80.9,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":65.4,"tags":[],"entries":1},{"name":"첫 번째 서약","grade":"전설","pct":50.9,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":36.9,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":31.5,"tags":[],"entries":1},{"name":"계승자","grade":"전설","pct":20.7,"tags":[],"entries":1},{"name":"오팔 성배","grade":"전설","pct":20.7,"tags":[],"entries":1},{"name":"이면","grade":"전설","pct":12.0,"tags":["고대"],"entries":1},{"name":"여름","grade":"전설","pct":10.5,"tags":["고대"],"entries":1},{"name":"금지된 계약","grade":"전설","pct":10.3,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"돌개+","grade":"전설","pct":87.8,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"유도","grade":"전설","pct":69.3,"tags":["신규"],"round_available":false,"dup":true},{"rank":3,"name":"비연+","grade":"전설","pct":60.6,"tags":["원형"],"round_available":true,"dup":true},{"rank":4,"name":"초음파+","grade":"전설","pct":23.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":5,"name":"호응+","grade":"전설","pct":22.3,"tags":["원형"],"round_available":true},{"rank":6,"name":"유도","grade":"전설","pct":11.0,"tags":["신규"],"round_available":false,"dup":true},{"rank":7,"name":"비연+","grade":"전설","pct":9.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"돌개+","grade":"전설","pct":6.0,"tags":["원형"],"round_available":true,"dup":true},{"rank":9,"name":"초음파+","grade":"전설","pct":5.0,"tags":["원형"],"round_available":true,"dup":true},{"rank":10,"name":"내상+","grade":"전설","pct":0.6,"tags":["원형"],"round_available":true}],"merged":[{"name":"돌개+","grade":"전설","pct":93.8,"tags":["원형"],"entries":2},{"name":"유도","grade":"전설","pct":80.3,"tags":["신규"],"entries":2},{"name":"비연+","grade":"전설","pct":69.9,"tags":["원형"],"entries":2},{"name":"초음파+","grade":"전설","pct":28.9,"tags":["원형"],"entries":2},{"name":"호응+","grade":"전설","pct":22.3,"tags":["원형"],"entries":1},{"name":"내상+","grade":"전설","pct":0.6,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"위대함","grade":"전설","pct":49.0,"tags":[],"round_available":true},{"rank":2,"name":"영원한 밤","grade":"전설","pct":30.7,"tags":[],"round_available":true},{"rank":3,"name":"다섯 번째 계절","grade":"전설","pct":4.4,"tags":["고대"],"round_available":false},{"rank":4,"name":"축복받은 각인","grade":"전설","pct":2.6,"tags":["고대"],"round_available":false},{"rank":5,"name":"과격한 각인","grade":"전설","pct":2.1,"tags":["고대"],"round_available":false},{"rank":6,"name":"빛바랜 별","grade":"전설","pct":1.9,"tags":[],"round_available":true},{"rank":7,"name":"변덕스러운 각인","grade":"전설","pct":1.6,"tags":["고대"],"round_available":false},{"rank":8,"name":"결의에 찬 각인","grade":"전설","pct":1.5,"tags":["고대"],"round_available":false},{"rank":9,"name":"순수한 어둠","grade":"전설","pct":1.3,"tags":["고대"],"round_available":false},{"rank":10,"name":"초월","grade":"전설","pct":1.3,"tags":[],"round_available":true}],"merged":[{"name":"위대함","grade":"전설","pct":49.0,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":30.7,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":4.4,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":2.6,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":2.1,"tags":["고대"],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":1.9,"tags":[],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":1.6,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":1.5,"tags":["고대"],"entries":1},{"name":"순수한 어둠","grade":"전설","pct":1.3,"tags":["고대"],"entries":1},{"name":"초월","grade":"전설","pct":1.3,"tags":[],"entries":1}]},"new_s3_accessory_rune":{"name":"유도","pct":69.3,"rank":2,"grade":"전설","tags":["신규"],"merged_pct":80.3,"entries":2,"skill":"플레임 애로우"},"new_s3_skills":[{"name":"사냥의 전율"},{"name":"셀레스티얼 애로우"}],"new_s3_skills_desc":"사냥의 전율은 드래곤 베인 사용 시 체력을 주기적으로 회복하고, 셀레스티얼 애로우는 드래곤 헌터 직후의 드래곤 베인에 추가 피해와 최종 피해 증가를 줍니다(마도 저항 비례).","patch_note":{"12_17":"대미지 수치 조정은 없습니다. 비연 룬을 낀 하트 시커가 지속 피해: 상처를 폭발시키게 됐고, 밤의 축복 발동 조건이 쉘 브레이커에서 플레임 애로우로 바뀌었습니다(드래곤 헌터는 설명만 추가).","12_23":null},"skill_remodel":{"code":"23 + 6/4","text":"개조 23 + 6/4,","confidence":"보통","status":"검증"},"engraving":{"text":"강타·방해·연타.","confidence":"보통","status":"검증","s2_tags":["방해","강타","연타"],"cheatsheet_1005":[{"name":"초음파 · 돌개 · 호응","engrave":"세공 강타·방해·연타","mod":"개조 23 6,4","note":"궁 사용 여부"}]},"stats":{"text":"시즌 스탯 5000 맞추고 나머지 치·추.","confidence":"보통","status":"검증","s2":["치명타 8000 이상","추가타 4000 이상","강타 7000 이상"],"cheatsheet_1005":[]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["시츄(치명타+추가타)","노르웨이 숲 고양이(치명타+강타)"]},"cycle":{"one_liner":"드릴 30층 사이클 공유(1건).","confidence":"미확인","status":"참고(미확인)","s2":["⚠️ 시즌2 재검증 필요(2025년 10월 시즌1 자료, 작성자 본인도 정확한지 확신 못한다고 밝힘): 초내돌 4321534 62223 / 비내돌 313432평353134 62223","궁극기 회전율이 전 직업 중 최상급이라 딜사이클 1바퀴에 궁극기가 자연스럽게 포함됨 - 저격 자세로 용화살 4발 충전 후 데들리 샷×3 + 드래곤 베인(잡몹 많으면 데스 스팅어 혼용)"],"cheatsheet_combos_1005":[]},"artifact":{"text":"확인 중","confidence":null,"status":"확인 중"},"alternative":null,"source_url":["https://erinn.kr/runes?job=장궁병","https://mabinogimobile.nipponhashi.com/ko/meta/longbow/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"뼈 인장·첫 번째 서약·무너진 경계 · 엠블럼 영원한 밤","skills_1_6":["쉘 브레이커","윙 스큐어","하트 시커","크래시 샷","플레임 애로우","드래곤 헌터"],"mods":"2346","sg":"강타 연타 방해","glance_1005":{"장신구":[["돌개","98.8%"],["초음파","98.6%"],["호응","97.7%"]],"방어구":[["뼈 인장","87.8%"],["첫 번째 서약","72.8%"],["무너진 경계","71.2%"],["금 간 봉인","40.9%"],["오팔 성배","40.7%"]],"무기":[["바위 칼날","43.7%"],["타오르는 영광","38.6%"]],"엠블럼":[["영원한 밤","57.6%"],["위대함","36.4%"]]},"glance_extra_1005":{"무기":["신화 죽음 12.8%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"돌개","pct":"98.8%"},{"name":"초음파","pct":"98.6%"},{"name":"호응","pct":"97.7%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"43.7%"},{"name":"타오르는 영광","pct":"38.6%"},{"name":"죽음","pct":"12.8%"}],"엠블럼":[{"group":"엠블럼"},{"name":"영원한 밤","pct":"57.6%"},{"name":"위대함","pct":"36.4%"}],"방어구":[{"group":"방어구"},{"name":"첫 번째 서약","pct":"72.8%"},{"name":"무너진 경계","pct":"71.2%"},{"name":"금 간 봉인","pct":"40.9%"},{"name":"흐릿한 형상","pct":"36.4%"},{"name":"뼈 인장","pct":"87.8%"},{"name":"오팔 성배","pct":"40.7%"},{"name":"계승자","pct":"31.8%"},{"name":"승전","pct":"21.4%"},{"name":"용 사냥꾼","pct":"13.9%"}]},"sets":[{"name":"초음파 · 돌개 · 호응","mod":"개조 23 6,4","sg":"강타 연타 방해","engrave":"세공 강타·방해·연타","note":"궁 사용 여부","by":""}],"content_sets":[],"combos":[{"old":true,"when":"09.07 기본","combo":"1 3 5 4 3 → 4 5 3 2 1 3 4","note":"이후 궁 사용","by":""},{"old":true,"when":"09.07 기본","combo":"4 3 1 2 5","note":"이후 3스가 돌아올 때마다 최우선 · 궁은 브레이크 타이밍","by":""}],"stat_goal":[],"tips":[],"vs_reports":[],"diff_note":null,"need":"10월 제보 없음 · 09.07 세팅 유지 10월 제보 없음 — 개조 23 6,4·궁 사용 여부가 그대로인지"},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"돌개","v":93.8,"d":2.5,"new":false},{"r":"유도","v":80.3,"d":30.5,"new":false},{"r":"비연","v":69.9,"d":33.7,"new":false}],"방어구":[{"r":"뼈 인장","v":89.1,"d":-0.7,"new":false},{"r":"무너진 경계","v":65.6,"d":-5.9,"new":false},{"r":"첫 번째 서약","v":50.9,"d":-17.8,"new":false},{"r":"용 사냥꾼","v":37.6,"d":0.9,"new":false},{"r":"금 간 봉인","v":31.5,"d":1.2,"new":false}],"무기":[{"r":"죽음","v":43.4,"d":4.7,"new":false},{"r":"바위 칼날","v":24.5,"d":-8.9,"new":false}],"엠블럼":[{"r":"위대함","v":49.1,"d":0.2,"new":false},{"r":"영원한 밤","v":30.9,"d":-6.5,"new":false}]},"line":"돌개 · 유도 · 비연 — 굳힘 (3·4위 차이 41.0%p)"},"card_digest":{"combo":"드릴 30층 사이클 공유 (1건) · 컨닝 콤보 없음","content":"초음파·돌개·호응 개조 23 + 6/4","pet":"확인 중 (시즌2: 시츄·고양이)","patch":{"12_17":"수치 조정 없음 · 비연 하트 시커가 상처 폭발, 밤의 축복 조건 셸 브레이커→플레임 애로우"}}},"마법사":{"job":"마법사","slug":"mage","role":"딜러","confidence":"보통","tags":["천옷","빠른스킬"],"weapon":{"top":[{"rank":1,"name":"계시+","grade":"전설","pct":41.6,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":20.3,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"유령 용","grade":"전설","pct":10.0,"tags":["고대"],"round_available":false},{"rank":4,"name":"계시+","grade":"전설","pct":7.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":5,"name":"망령 군마","grade":"전설","pct":5.3,"tags":["고대"],"round_available":false},{"rank":6,"name":"환영 까마귀","grade":"전설","pct":3.6,"tags":["고대"],"round_available":false},{"rank":7,"name":"죽음","grade":"신화","pct":2.3,"tags":[],"round_available":true,"dup":true},{"rank":8,"name":"돌비늘 독사","grade":"전설","pct":1.5,"tags":["고대"],"round_available":false},{"rank":9,"name":"핏빛 사냥개","grade":"전설","pct":1.4,"tags":["고대"],"round_available":false},{"rank":10,"name":"무거운 일격","grade":"전설","pct":1.2,"tags":["고대"],"round_available":false}],"merged":[{"name":"계시+","grade":"전설","pct":49.0,"tags":["원형"],"entries":2},{"name":"죽음","grade":"신화","pct":22.6,"tags":[],"entries":2},{"name":"유령 용","grade":"전설","pct":10.0,"tags":["고대"],"entries":1},{"name":"망령 군마","grade":"전설","pct":5.3,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":3.6,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":1.5,"tags":["고대"],"entries":1},{"name":"핏빛 사냥개","grade":"전설","pct":1.4,"tags":["고대"],"entries":1},{"name":"무거운 일격","grade":"전설","pct":1.2,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"봉인술사","grade":"전설","pct":78.5,"tags":[],"round_available":true},{"rank":2,"name":"금 간 봉인","grade":"전설","pct":59.9,"tags":[],"round_available":true},{"rank":3,"name":"무한한 탐욕","grade":"전설","pct":53.5,"tags":[],"round_available":true},{"rank":4,"name":"오팔 성배","grade":"전설","pct":31.4,"tags":[],"round_available":false},{"rank":5,"name":"용 사냥꾼","grade":"신화","pct":27.7,"tags":[],"round_available":true},{"rank":6,"name":"첫 번째 서약","grade":"전설","pct":20.4,"tags":[],"round_available":true},{"rank":7,"name":"계승자","grade":"전설","pct":19.2,"tags":[],"round_available":true},{"rank":8,"name":"무너진 경계","grade":"전설","pct":15.1,"tags":[],"round_available":true},{"rank":9,"name":"바다뱀+","grade":"전설","pct":14.7,"tags":["원형"],"round_available":true},{"rank":10,"name":"금지된 계약","grade":"전설","pct":12.6,"tags":["고대"],"round_available":false}],"merged":[{"name":"봉인술사","grade":"전설","pct":78.5,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":59.9,"tags":[],"entries":1},{"name":"무한한 탐욕","grade":"전설","pct":53.5,"tags":[],"entries":1},{"name":"오팔 성배","grade":"전설","pct":31.4,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":27.7,"tags":[],"entries":1},{"name":"첫 번째 서약","grade":"전설","pct":20.4,"tags":[],"entries":1},{"name":"계승자","grade":"전설","pct":19.2,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":15.1,"tags":[],"entries":1},{"name":"바다뱀+","grade":"전설","pct":14.7,"tags":["원형"],"entries":1},{"name":"금지된 계약","grade":"전설","pct":12.6,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"우레+","grade":"전설","pct":85.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"빙창+","grade":"전설","pct":69.0,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"종말","grade":"전설","pct":55.3,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"종말","grade":"전설","pct":36.4,"tags":["신규"],"round_available":false,"dup":true},{"rank":5,"name":"서리가시+","grade":"전설","pct":25.3,"tags":["원형"],"round_available":true},{"rank":6,"name":"산사태+","grade":"전설","pct":6.8,"tags":["원형"],"round_available":true},{"rank":7,"name":"운석+","grade":"전설","pct":6.7,"tags":["원형"],"round_available":true},{"rank":8,"name":"우레+","grade":"전설","pct":4.8,"tags":["원형"],"round_available":true,"dup":true},{"rank":9,"name":"증폭+","grade":"전설","pct":1.5,"tags":["원형"],"round_available":true},{"rank":10,"name":"빙창+","grade":"전설","pct":1.4,"tags":["원형"],"round_available":true,"dup":true}],"merged":[{"name":"종말","grade":"전설","pct":91.7,"tags":["신규"],"entries":2},{"name":"우레+","grade":"전설","pct":90.2,"tags":["원형"],"entries":2},{"name":"빙창+","grade":"전설","pct":70.4,"tags":["원형"],"entries":2},{"name":"서리가시+","grade":"전설","pct":25.3,"tags":["원형"],"entries":1},{"name":"산사태+","grade":"전설","pct":6.8,"tags":["원형"],"entries":1},{"name":"운석+","grade":"전설","pct":6.7,"tags":["원형"],"entries":1},{"name":"증폭+","grade":"전설","pct":1.5,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"영원한 밤","grade":"전설","pct":46.4,"tags":[],"round_available":true},{"rank":2,"name":"위대함","grade":"전설","pct":26.8,"tags":[],"round_available":true},{"rank":3,"name":"다섯 번째 계절","grade":"전설","pct":5.2,"tags":["고대"],"round_available":false},{"rank":4,"name":"빛바랜 별","grade":"전설","pct":3.7,"tags":[],"round_available":true},{"rank":5,"name":"해방","grade":"전설","pct":3.0,"tags":[],"round_available":true},{"rank":6,"name":"간교한 각인","grade":"전설","pct":2.4,"tags":["고대"],"round_available":false},{"rank":7,"name":"변덕스러운 각인","grade":"전설","pct":2.4,"tags":["고대"],"round_available":false},{"rank":8,"name":"축복받은 각인","grade":"전설","pct":2.3,"tags":["고대"],"round_available":false},{"rank":9,"name":"결의에 찬 각인","grade":"전설","pct":2.1,"tags":["고대"],"round_available":false},{"rank":10,"name":"과격한 각인","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false}],"merged":[{"name":"영원한 밤","grade":"전설","pct":46.4,"tags":[],"entries":1},{"name":"위대함","grade":"전설","pct":26.8,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":5.2,"tags":["고대"],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":3.7,"tags":[],"entries":1},{"name":"해방","grade":"전설","pct":3.0,"tags":[],"entries":1},{"name":"간교한 각인","grade":"전설","pct":2.4,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.4,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":2.3,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":2.1,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":1.8,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"종말","pct":55.3,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":91.7,"entries":2,"skill":"파이어 볼"},"new_s3_skills":[{"name":"마나 플럭스"},{"name":"스타 스톰"}],"new_s3_skills_desc":"마나 플럭스는 메디테이션 발동 시 확률로 마나를 두 배 회복하고, 스타 스톰은 다크 메테오 2회마다 적을 끌어모으며 받는 최종 피해를 올리는 별빛 폭풍을 만듭니다.","patch_note":{"12_17":"볼트 마법 조합 대미지가 200% 올랐습니다. 다크 메테오는 오버 서지의 스킬 피해 증가를 받게 됐고, 스킬 사용 속도 +10%와 캐스팅 및 차지 속도 +10%가 붙었습니다.","12_23":null},"skill_remodel":{"code":"123","text":"개조 123,","confidence":"보통","status":"검증"},"engraving":{"text":"원소·방해·강타(원소강 논쟁).","confidence":"보통","status":"검증","s2_tags":["원소","방해","연타/강타/소환"],"cheatsheet_1005":[{"name":"운석 · 우레 · 서리가시","engrave":"세공 원소·방해·강타","mod":"개조 123","note":"사냥터용 — 서리가시 48.4% (영상 댓글)"},{"name":"운석 · 우레 · 빙창","engrave":"세공 원소·방해·강타","mod":"개조 123","note":"어비스·레이드는 대부분 빙창 — 50.0% (영상 댓글 · 10월 제보도 빙창 우선)"}]},"stats":{"text":"계시·봉술·5신속이면 빠스 4천, 나머지 연(강)스추 균등.","confidence":"미확인","status":"참고(미확인)","s2":["빠른스킬 3000~4000","치명타 8000","연강합(연타+강타) 6000","스킬위력·추가타는 남는 스탯에 적당히 분배"],"cheatsheet_1005":[]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["3반사신경 햄스터(치명타 위주)","노르웨이 숲 고양이(치명타+강타)","시츄(치명타+추가타)"]},"cycle":{"one_liner":"카브락 매우 어려움: 1브 궁+치비, 밤축마다 궁, 4번째 궁은 2브.","confidence":"미확인","status":"참고(미확인)","s2":["⚠️ 시즌2 재검증 필요(2025년 10월 시즌1 자료): 우운서(운석+우레+서리가시) 41 시작, 12345 순서대로 / 우운산(운석+우레+빙창) 41325 시작, 쿨 되는 대로","시즌2에서는 캐스팅(빠른 스킬) 속도 확보가 핵심 - 마나 회복이 캐스팅 속도에 크게 좌우됨"],"cheatsheet_combos_1005":[{"when":"10월 콘텐츠 무관","combo":"우레 없이 2 · 3 자동 → 4 로 밤의 축복 → 5 로 마나 조절","note":"빙창이 먼저 나가게 · 브레이크가 필요할 때 2번 위주로 연타","by":"저거슨"}]},"artifact":{"text":"5신속(시전 속도).","confidence":"미확인","status":"참고(미확인)"},"alternative":"원브: 계시 / 빛별 / 봉술 무탐 흐형 무경.","source_url":["https://erinn.kr/runes?job=마법사","https://mabinogimobile.nipponhashi.com/ko/meta/mage/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"봉인술사·금 간 봉인·무한한 탐욕 · 장신구 3번째는 어비스·레이드 빙창, 사냥터 서리가시","skills_1_6":["라이트닝","파이어 볼","아이스 대거","텔레키네시스","마나 스톰","마나 인피니티"],"mods":"123|123","sg":"강타 방해 원소 강타 방해 원소","glance_1005":{"장신구":[["운석","98.8%"],["우레","91.6%"],["빙창","50.0%"],["서리가시","48.4%"]],"방어구":[["봉인술사","88.2%"],["금 간 봉인","74.6%"],["무한한 탐욕","70.2%"],["계승자","49.7%"],["오팔 성배","44.2%"]],"무기":[["계시","94.6%"]],"엠블럼":[["영원한 밤","62.0%"]]},"glance_extra_1005":{},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"운석","pct":"98.8%"},{"name":"우레","pct":"91.6%"},{"name":"빙창","pct":"50.0%"},{"name":"서리가시","pct":"48.4%"}],"무기":[{"group":"무기"},{"name":"계시","pct":"94.6%"}],"엠블럼":[{"group":"엠블럼"},{"name":"영원한 밤","pct":"62.0%"},{"name":"위대함","pct":"21.1%"}],"방어구":[{"group":"방어구"},{"name":"첫 번째 서약","pct":"33.2%"},{"name":"금 간 봉인","pct":"74.6%"},{"name":"무너진 경계","pct":"36.4%"},{"name":"봉인술사","pct":"88.2%"},{"name":"무한한 탐욕","pct":"70.2%"},{"name":"계승자","pct":"49.7%"},{"name":"오팔 성배","pct":"44.2%"},{"name":"칼바람","pct":"21.7%"},{"name":"용 사냥꾼","pct":"12.4%"}]},"sets":[{"name":"운석 · 우레 · 서리가시","mod":"개조 123","sg":"강타 방해 원소","engrave":"세공 원소·방해·강타","note":"사냥터용 — 서리가시 48.4% (영상 댓글)","by":""},{"name":"운석 · 우레 · 빙창","mod":"개조 123","sg":"강타 방해 원소","engrave":"세공 원소·방해·강타","note":"어비스·레이드는 대부분 빙창 — 50.0% (영상 댓글 · 10월 제보도 빙창 우선)","by":""}],"content_sets":[],"combos":[{"old":false,"when":"10월 콘텐츠 무관","combo":"우레 없이 2 · 3 자동 → 4 로 밤의 축복 → 5 로 마나 조절","note":"빙창이 먼저 나가게 · 브레이크가 필요할 때 2번 위주로 연타","by":"저거슨"},{"old":true,"when":"09.07 기본","combo":"4 → 1 → 3 → 2 → 5","note":"","by":""}],"stat_goal":[],"tips":[],"vs_reports":[],"diff_note":null,"need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"종말","v":91.7,"d":10.9,"new":false},{"r":"우레","v":90.2,"d":-0.3,"new":false},{"r":"빙창","v":70.4,"d":14.1,"new":false}],"방어구":[{"r":"봉인술사","v":81.4,"d":-3.6,"new":false},{"r":"금 간 봉인","v":60.1,"d":-7.9,"new":false},{"r":"무한한 탐욕","v":53.5,"d":-12.1,"new":false},{"r":"오팔 성배","v":31.4,"d":-3.0,"new":false},{"r":"용 사냥꾼","v":28.3,"d":1.8,"new":false}],"무기":[{"r":"계시","v":49,"d":-16,"new":false},{"r":"죽음","v":22.6,"d":9.0,"new":false}],"엠블럼":[{"r":"영원한 밤","v":46.6,"d":-8.5,"new":false},{"r":"위대함","v":26.9,"d":1.3,"new":false}]},"line":"종말 · 우레 · 빙창 — 굳힘 (3·4위 차이 44.8%p)"},"card_digest":{"combo":"11월 콘텐츠 무관: 우레 없이 2·3 자동 → 4로 밤의 축복 → 5로 마나 조절","content":"운석·우레·서리가시 개조 123(사냥터) / 운석·우레·빙창(어비스·레이드)","pet":"확인 중 (시즌2: 시츄·고양이·햄스터)","patch":{"12_17":"볼트 마법 조합 +200% · 다크 메테오에 오버 서지 적용 · 스킬 사용·캐스팅 속도 +10%"}}},"화염술사":{"job":"화염술사","slug":"firemage","role":"딜러","confidence":"높음","tags":["천옷","스킬위력"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":31.3,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"망령 군마","grade":"전설","pct":13.5,"tags":["고대"],"round_available":false},{"rank":3,"name":"죽음","grade":"신화","pct":12.0,"tags":[],"round_available":true,"dup":true},{"rank":4,"name":"유령 용","grade":"전설","pct":11.6,"tags":["고대"],"round_available":false},{"rank":5,"name":"환영 까마귀","grade":"전설","pct":6.2,"tags":["고대"],"round_available":false},{"rank":6,"name":"바위 칼날","grade":"전설","pct":5.7,"tags":[],"round_available":true},{"rank":7,"name":"돌비늘 독사","grade":"전설","pct":3.8,"tags":["고대"],"round_available":false},{"rank":8,"name":"부식","grade":"전설","pct":2.7,"tags":["고대"],"round_available":false},{"rank":9,"name":"그림자 거미","grade":"전설","pct":2.3,"tags":["고대"],"round_available":false},{"rank":10,"name":"광채+","grade":"전설","pct":1.9,"tags":["원형"],"round_available":true}],"merged":[{"name":"죽음","grade":"신화","pct":43.3,"tags":[],"entries":2},{"name":"망령 군마","grade":"전설","pct":13.5,"tags":["고대"],"entries":1},{"name":"유령 용","grade":"전설","pct":11.6,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":6.2,"tags":["고대"],"entries":1},{"name":"바위 칼날","grade":"전설","pct":5.7,"tags":[],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":3.8,"tags":["고대"],"entries":1},{"name":"부식","grade":"전설","pct":2.7,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":2.3,"tags":["고대"],"entries":1},{"name":"광채+","grade":"전설","pct":1.9,"tags":["원형"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"뼈 인장","grade":"전설","pct":49.2,"tags":[],"round_available":true},{"rank":2,"name":"금 간 봉인","grade":"전설","pct":42.1,"tags":[],"round_available":true},{"rank":3,"name":"무너진 경계","grade":"전설","pct":41.7,"tags":[],"round_available":true},{"rank":4,"name":"용 사냥꾼","grade":"신화","pct":38.7,"tags":[],"round_available":true},{"rank":5,"name":"이면","grade":"전설","pct":19.5,"tags":["고대"],"round_available":false},{"rank":6,"name":"계승자","grade":"전설","pct":17.8,"tags":[],"round_available":true},{"rank":7,"name":"검호","grade":"전설","pct":16.6,"tags":["고대"],"round_available":false},{"rank":8,"name":"여름","grade":"전설","pct":15.6,"tags":["고대"],"round_available":false},{"rank":9,"name":"금지된 계약","grade":"전설","pct":14.3,"tags":["고대"],"round_available":false},{"rank":10,"name":"마지막 겨울","grade":"전설","pct":13.9,"tags":["고대"],"round_available":false}],"merged":[{"name":"뼈 인장","grade":"전설","pct":49.2,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":42.1,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":41.7,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":38.7,"tags":[],"entries":1},{"name":"이면","grade":"전설","pct":19.5,"tags":["고대"],"entries":1},{"name":"계승자","grade":"전설","pct":17.8,"tags":[],"entries":1},{"name":"검호","grade":"전설","pct":16.6,"tags":["고대"],"entries":1},{"name":"여름","grade":"전설","pct":15.6,"tags":["고대"],"entries":1},{"name":"금지된 계약","grade":"전설","pct":14.3,"tags":["고대"],"entries":1},{"name":"마지막 겨울","grade":"전설","pct":13.9,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"폭격+","grade":"전설","pct":89.6,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"청염+","grade":"전설","pct":72.8,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"불타는 별","grade":"전설","pct":63.2,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"불타는 별","grade":"전설","pct":30.1,"tags":["신규"],"round_available":false,"dup":true},{"rank":5,"name":"잿더미+","grade":"전설","pct":15.2,"tags":["원형"],"round_available":true},{"rank":6,"name":"청염+","grade":"전설","pct":9.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":7,"name":"폭격+","grade":"전설","pct":8.7,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"분출+","grade":"전설","pct":6.0,"tags":["원형"],"round_available":true},{"rank":9,"name":"발화+","grade":"전설","pct":0.7,"tags":["원형"],"round_available":true},{"rank":10,"name":"불씨+","grade":"전설","pct":0.4,"tags":["원형"],"round_available":true}],"merged":[{"name":"폭격+","grade":"전설","pct":98.3,"tags":["원형"],"entries":2},{"name":"불타는 별","grade":"전설","pct":93.3,"tags":["신규"],"entries":2},{"name":"청염+","grade":"전설","pct":82.7,"tags":["원형"],"entries":2},{"name":"잿더미+","grade":"전설","pct":15.2,"tags":["원형"],"entries":1},{"name":"분출+","grade":"전설","pct":6.0,"tags":["원형"],"entries":1},{"name":"발화+","grade":"전설","pct":0.7,"tags":["원형"],"entries":1},{"name":"불씨+","grade":"전설","pct":0.4,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"영원한 밤","grade":"전설","pct":41.5,"tags":[],"round_available":true},{"rank":2,"name":"위대함","grade":"전설","pct":21.8,"tags":[],"round_available":true},{"rank":3,"name":"해방","grade":"전설","pct":10.0,"tags":[],"round_available":true},{"rank":4,"name":"다섯 번째 계절","grade":"전설","pct":5.6,"tags":["고대"],"round_available":false},{"rank":5,"name":"변덕스러운 각인","grade":"전설","pct":4.3,"tags":["고대"],"round_available":false},{"rank":6,"name":"축복받은 각인","grade":"전설","pct":3.9,"tags":["고대"],"round_available":false},{"rank":7,"name":"과격한 각인","grade":"전설","pct":2.9,"tags":["고대"],"round_available":false},{"rank":8,"name":"흉포한 각인","grade":"전설","pct":2.7,"tags":["고대"],"round_available":false},{"rank":9,"name":"결의에 찬 각인","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false},{"rank":10,"name":"간교한 각인","grade":"전설","pct":1.7,"tags":["고대"],"round_available":false}],"merged":[{"name":"영원한 밤","grade":"전설","pct":41.5,"tags":[],"entries":1},{"name":"위대함","grade":"전설","pct":21.8,"tags":[],"entries":1},{"name":"해방","grade":"전설","pct":10.0,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":5.6,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":4.3,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":3.9,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":2.9,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":2.7,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":1.8,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":1.7,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"불타는 별","pct":63.2,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":93.3,"entries":2,"skill":"플래시오버"},"new_s3_skills":[{"name":"온기"},{"name":"별의 용광로"}],"new_s3_skills_desc":"온기는 버닝 소울 중 이동 속도를 올리고, 별의 용광로는 작열을 별의 불길로 강화해 익스플로전에 추가 폭발을 붙입니다(마도 저항 비례).","patch_note":{"12_17":"이그나이트의 치명타 피해 증가가 10%→15%로 오르고, 스파크에 적에게 주는 피해 +10%가 붙었습니다.","12_23":null},"skill_remodel":{"code":"136","text":"개조 136(대안 123),","confidence":"보통","status":"검증"},"engraving":{"text":"원소·강타 > 연타·방해.","confidence":"보통","status":"검증","s2_tags":["원소","연타","강타"],"cheatsheet_1005":[{"name":"폭격 · 분출 · 청염","engrave":"세공 원소·강타 › 연타·방해","mod":"개조 136","note":"채용률 기준 (세 개 모두 97% 이상) · 09.07 세팅"},{"name":"폭격 · 불기둥 · 청염","engrave":"세공 원소 › 강타 › 방해","mod":"개조 123","note":"막보스 기갱용(원브컷) — 4·6에 밤의 축복이 켜져 브레이크 전까지 분출(4)을 안 쓰고 열기를 모으므로 분출 자리를 열풍·불기둥(2)으로 (영상 댓글) · 불기둥 채용률 3% 미만"}]},"stats":{"text":"추가타 4500+ · 브레이크 3000+( 기록용 브레이크 5000+), 강타 몰빵 반론.","confidence":"보통","status":"검증","s2":["스킬위력 4천 후반대","연타강타합 5천대","치명타 9천대 이상","추가타 2천~3천대"],"cheatsheet_1005":["치명타 8000 · 스킬 위력 5000 · 강타 또는 연타 5000 · 추가타 4500+ · 브레이크 3000+ (도시락 이상 음식 기준) — 기록 갱신용은 강타/연타를 내리고 브레이크 5000+","[반론] 반론 추가타를 버리고 강타 강화(뼈 인장·3스 강화)로 — 위 목표의 추가타 4500+와 갈림"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["치강·치연·치추 중 자유 (위대함=치강, 해방=치연, 영원한 밤=치추)"]},"cycle":{"one_liner":"확인 중","confidence":null,"status":"확인 중","s2":["⚠️ 2026-08-24 사용자 확인(시즌2 세팅가이드 이미지 자료): 시즌2 폭격·청염·분출(개조 136) 세팅 기준 '청폭분 사이클' A/B/C/D로 확정 - 이전(2026-08-21)에 mabilife.com 근거로 '운용형(고정 사이클 없음)'으로 정정했던 내용을 이번 자료 확인 후 다시 교체","A: 421 31115 / 3단계 진입 후 113 15 123 5113 13 / 1415 125 1115","B: 113 15 123 5113 13 / 3단계 진입","C: 1415 125 115 / 3단계 진입","D: 6 313 24 31 113 15 평13","운용: 평상시 A→B→C→B→C… 반복, 궁극기 사용 시 D→C→B→C… 반복"],"cheatsheet_combos_1005":[{"when":"10월 수동","combo":"4 스 아끼기 → 브탐에 궁(버닝 채우기) → 3 스 → 1 2 1 2 3 1 2 3 반복","note":"브탐 즈음엔 1·2도 쿨 모아 두기","by":"라사/뽀당이 (정리)"},{"when":"10월 반오토","combo":"어시스트 1 · 2 스 켜고 3 · 4 · 5 끔 → 브탐에 어시 켜고 3 스는 열기 풀일 때","note":"","by":"라사/뽀당이 (정리)"}]},"artifact":{"text":"분쇄 강인함 기교 + 순수/조화, 또는 3마력 강타 분쇄.","confidence":"미확인","status":"참고(미확인)"},"alternative":"바칼 영밤 청폭분 + 무경 금봉 뼈인장 용사 고정, 봉술/계승자.","source_url":["https://erinn.kr/runes?job=화염술사","https://mabinogimobile.nipponhashi.com/ko/meta/firemage/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"뼈 인장 고정 · 엠블럼은 펫·각성에 따라 해방/위대함(제보)","skills_1_6":["래피드 파이어","파이어스톰","플레임 캐논","플래시오버","익스플로전","인페르노"],"mods":"136|123","sg":"강타 연타 방해 원소 강타 방해 원소","glance_1005":{"장신구":[["폭격","99.5%"],["청염","99.0%"],["분출","97.7%"]],"방어구":[["뼈 인장","92.3%"],["무너진 경계","75.5%"],["금 간 봉인","69.8%"],["계승자","41.1%"],["첫 번째 서약","39.6%"]],"무기":[["바위 칼날","57.2%"],["광채","20.6%"]],"엠블럼":[["영원한 밤","47.4%"],["위대함","31.5%"]]},"glance_extra_1005":{"무기":["신화 죽음 12.8%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"폭격","pct":"99.5%"},{"name":"청염","pct":"99.0%"},{"name":"분출","pct":"97.7%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"57.2%"},{"name":"광채","pct":"20.6%"},{"name":"죽음","pct":"12.8%"}],"엠블럼":[{"group":"엠블럼"},{"name":"영원한 밤","pct":"47.4%"},{"name":"위대함","pct":"31.5%"},{"name":"해방","pct":"17.0%"}],"방어구":[{"group":"방어구"},{"name":"첫 번째 서약","pct":"39.6%"},{"name":"교차하는 사슬","pct":"34.7%"},{"name":"무너진 경계","pct":"75.5%"},{"name":"금 간 봉인","pct":"69.8%"},{"name":"별바라기","pct":"29.1%"},{"name":"뼈 인장","pct":"92.3%"},{"name":"계승자","pct":"41.1%"},{"name":"용 사냥꾼","pct":"16.5%"}]},"sets":[{"name":"폭격 · 분출 · 청염","mod":"개조 136","sg":"강타 연타 방해 원소","engrave":"세공 원소·강타 › 연타·방해","note":"채용률 기준 (세 개 모두 97% 이상) · 09.07 세팅","by":""},{"name":"폭격 · 불기둥 · 청염","mod":"개조 123","sg":"강타 방해 원소","engrave":"세공 원소 › 강타 › 방해","note":"막보스 기갱용(원브컷) — 4·6에 밤의 축복이 켜져 브레이크 전까지 분출(4)을 안 쓰고 열기를 모으므로 분출 자리를 열풍·불기둥(2)으로 (영상 댓글) · 불기둥 채용률 3% 미만","by":"라사/뽀당이 (정리)"}],"content_sets":[{"ct":"어비스·레이드 범용","we":"무기 광채 · 엠블럼 해방 / 위대함","armor":["계승자","금 간 봉인","무너진 경계","뼈 인장","교차하는 사슬"],"note":"치명타·연타 펫이면 해방 + 레벨업 카드 95 난타/100 연타 각성 + 교차하는 사슬 · 치명타·강타(추가타) 펫이면 위대함 + 95 강격/100 강타 각성 + 첫 번째 서약 · 계승자 자리는 파티에 음유시인이 있으면 무한한 탐욕, 힐러가 있으면 끓는 피 · 무기는 신화 죽음도","by":"익명"}],"combos":[{"old":false,"when":"10월 수동","combo":"4 스 아끼기 → 브탐에 궁(버닝 채우기) → 3 스 → 1 2 1 2 3 1 2 3 반복","note":"브탐 즈음엔 1·2도 쿨 모아 두기","by":"라사/뽀당이 (정리)"},{"old":false,"when":"10월 반오토","combo":"어시스트 1 · 2 스 켜고 3 · 4 · 5 끔 → 브탐에 어시 켜고 3 스는 열기 풀일 때","note":"","by":"라사/뽀당이 (정리)"},{"old":true,"when":"09.07 버닝 사이클","combo":"4 2 1 → 3 1 1 1 5 → 버닝 3단계 → 1 1 3 → 1 5 → 1 2 (평) 3 → 5 1 1 3 → 1 (평) 3 → 버닝 종료 예고 때 3 → 종료 후 1 4 1 5 → 1 2 5 → 1 1 5 → 버닝 3단계 재진입","note":"","by":""}],"stat_goal":[{"text":"치명타 8000 · 스킬 위력 5000 · 강타 또는 연타 5000 · 추가타 4500+ · 브레이크 3000+ (도시락 이상 음식 기준) — 기록 갱신용은 강타/연타를 내리고 브레이크 5000+","by":["익명"]},{"text":"[반론] 반론 추가타를 버리고 강타 강화(뼈 인장·3스 강화)로 — 위 목표의 추가타 4500+와 갈림","by":["던컨/찬녹차"]}],"tips":[],"vs_reports":[{"text":"방어구 5번째 교차하는 사슬 ↔ 첫 번째 서약: 강타 쪽으로 바뀌어 사슬(연타 강화)보다 서약(강타 강화) — 채용률도 서약 39.6%(5위)","by":["던컨/찬녹차"]},{"text":"엠블럼: \"영원한 밤은 딜 압축이 약해 상위권에서 안 쓴다\"는 제보 — 제보 2건 모두 해방·위대함","by":[]},{"text":"장신구: 정리 제보는 분출 대신 불기둥 — 채용률은 분출 97.7% · 불기둥은 막보스 기갱 원브컷용(영상 댓글)","by":[]}],"diff_note":"엠블럼: \"영원한 밤은 딜 압축이 약해 상위권에서 안 쓴다\"는 제보 — 제보 2건 모두 해방·위대함","need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"폭격","v":98.3,"d":-0.4,"new":false},{"r":"불타는 별","v":93.3,"d":24.2,"new":false},{"r":"청염","v":82.7,"d":-8.7,"new":false}],"방어구":[{"r":"뼈 인장","v":50.9,"d":-21.6,"new":false},{"r":"금 간 봉인","v":42.2,"d":-8.1,"new":false},{"r":"무너진 경계","v":42,"d":-10.4,"new":false},{"r":"용 사냥꾼","v":40.9,"d":-4.6,"new":false},{"r":"이면","v":19.5,"d":11.0,"new":false}],"무기":[{"r":"죽음","v":43.3,"d":-5.4,"new":false},{"r":"망령 군마","v":13.5,"d":7.4,"new":false}],"엠블럼":[{"r":"영원한 밤","v":42,"d":-4.5,"new":false},{"r":"위대함","v":21.9,"d":-1.4,"new":false}]},"line":"폭격 · 불타는 별 · 청염 — 굳힘 (3·4위 차이 67.4%p)"},"card_digest":{"combo":"수동 4스 아끼기→브탐에 궁→3스→1-2-1-2-3-1-2-3 반복","content":"폭격·분출·청염 개조 136(채용률 기준) / 폭격·불기둥·청염(막보스)","pet":"확인 중 (시즌3 자료 없음)","patch":{"12_17":"이그나이트 치명타 피해 10→15% · 스파크 피해 +10%"}}},"빙결술사":{"job":"빙결술사","slug":"frostmage","role":"딜러","confidence":"보통","tags":["천옷","스킬위력"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":30.5,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":15.2,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"유령 용","grade":"전설","pct":11.0,"tags":["고대"],"round_available":false},{"rank":4,"name":"망령 군마","grade":"전설","pct":10.4,"tags":["고대"],"round_available":false},{"rank":5,"name":"바위 칼날","grade":"전설","pct":5.6,"tags":[],"round_available":true},{"rank":6,"name":"환영 까마귀","grade":"전설","pct":4.9,"tags":["고대"],"round_available":false},{"rank":7,"name":"그림자 거미","grade":"전설","pct":3.8,"tags":["고대"],"round_available":false},{"rank":8,"name":"핏빛 사냥개","grade":"전설","pct":3.0,"tags":["고대"],"round_available":false},{"rank":9,"name":"돌비늘 독사","grade":"전설","pct":2.9,"tags":["고대"],"round_available":false},{"rank":10,"name":"비틀린 송곳니","grade":"전설","pct":2.7,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":45.7,"tags":[],"entries":2},{"name":"유령 용","grade":"전설","pct":11.0,"tags":["고대"],"entries":1},{"name":"망령 군마","grade":"전설","pct":10.4,"tags":["고대"],"entries":1},{"name":"바위 칼날","grade":"전설","pct":5.6,"tags":[],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":4.9,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":3.8,"tags":["고대"],"entries":1},{"name":"핏빛 사냥개","grade":"전설","pct":3.0,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":2.9,"tags":["고대"],"entries":1},{"name":"비틀린 송곳니","grade":"전설","pct":2.7,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"위엄","grade":"전설","pct":37.6,"tags":[],"round_available":true},{"rank":2,"name":"칼바람","grade":"전설","pct":36.4,"tags":[],"round_available":true},{"rank":3,"name":"무너진 경계","grade":"전설","pct":32.3,"tags":[],"round_available":true},{"rank":4,"name":"용 사냥꾼","grade":"신화","pct":30.9,"tags":[],"round_available":true},{"rank":5,"name":"금 간 봉인","grade":"전설","pct":23.5,"tags":[],"round_available":true},{"rank":6,"name":"마지막 겨울","grade":"전설","pct":18.0,"tags":["고대"],"round_available":false},{"rank":7,"name":"금지된 계약","grade":"전설","pct":17.1,"tags":["고대"],"round_available":false},{"rank":8,"name":"선봉장","grade":"전설","pct":15.7,"tags":["고대"],"round_available":false},{"rank":9,"name":"서광","grade":"전설","pct":14.0,"tags":[],"round_available":true},{"rank":10,"name":"여름","grade":"전설","pct":13.7,"tags":["고대"],"round_available":false}],"merged":[{"name":"위엄","grade":"전설","pct":37.6,"tags":[],"entries":1},{"name":"칼바람","grade":"전설","pct":36.4,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":32.3,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":30.9,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":23.5,"tags":[],"entries":1},{"name":"마지막 겨울","grade":"전설","pct":18.0,"tags":["고대"],"entries":1},{"name":"금지된 계약","grade":"전설","pct":17.1,"tags":["고대"],"entries":1},{"name":"선봉장","grade":"전설","pct":15.7,"tags":["고대"],"entries":1},{"name":"서광","grade":"전설","pct":14.0,"tags":[],"entries":1},{"name":"여름","grade":"전설","pct":13.7,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"설원+","grade":"전설","pct":88.8,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"빙하+","grade":"전설","pct":63.6,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"얼어붙은 바람","grade":"전설","pct":59.1,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"빙하+","grade":"전설","pct":35.5,"tags":["원형"],"round_available":true,"dup":true},{"rank":5,"name":"북풍+","grade":"전설","pct":31.1,"tags":["원형"],"round_available":true,"dup":true},{"rank":6,"name":"설원+","grade":"전설","pct":6.7,"tags":["원형"],"round_available":true,"dup":true},{"rank":7,"name":"얼어붙은 바람","grade":"전설","pct":5.8,"tags":["신규"],"round_available":false,"dup":true},{"rank":8,"name":"빙검+","grade":"전설","pct":4.4,"tags":["원형"],"round_available":true},{"rank":9,"name":"북풍+","grade":"전설","pct":0.8,"tags":["원형"],"round_available":true,"dup":true},{"rank":10,"name":"오로라+","grade":"전설","pct":0.7,"tags":["원형"],"round_available":true}],"merged":[{"name":"빙하+","grade":"전설","pct":99.1,"tags":["원형"],"entries":2},{"name":"설원+","grade":"전설","pct":95.5,"tags":["원형"],"entries":2},{"name":"얼어붙은 바람","grade":"전설","pct":64.9,"tags":["신규"],"entries":2},{"name":"북풍+","grade":"전설","pct":31.9,"tags":["원형"],"entries":2},{"name":"빙검+","grade":"전설","pct":4.4,"tags":["원형"],"entries":1},{"name":"오로라+","grade":"전설","pct":0.7,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"영원한 밤","grade":"전설","pct":40.9,"tags":[],"round_available":true},{"rank":2,"name":"해방","grade":"전설","pct":11.9,"tags":[],"round_available":true},{"rank":3,"name":"빛바랜 별","grade":"전설","pct":11.8,"tags":[],"round_available":true},{"rank":4,"name":"위대함","grade":"전설","pct":6.4,"tags":[],"round_available":true},{"rank":5,"name":"다섯 번째 계절","grade":"전설","pct":6.2,"tags":["고대"],"round_available":false},{"rank":6,"name":"과격한 각인","grade":"전설","pct":4.3,"tags":["고대"],"round_available":false},{"rank":7,"name":"변덕스러운 각인","grade":"전설","pct":3.1,"tags":["고대"],"round_available":false},{"rank":8,"name":"흉포한 각인","grade":"전설","pct":3.0,"tags":["고대"],"round_available":false},{"rank":9,"name":"축복받은 각인","grade":"전설","pct":2.8,"tags":["고대"],"round_available":false},{"rank":10,"name":"간교한 각인","grade":"전설","pct":2.1,"tags":["고대"],"round_available":false}],"merged":[{"name":"영원한 밤","grade":"전설","pct":40.9,"tags":[],"entries":1},{"name":"해방","grade":"전설","pct":11.9,"tags":[],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":11.8,"tags":[],"entries":1},{"name":"위대함","grade":"전설","pct":6.4,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":6.2,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":4.3,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":3.1,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":3.0,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":2.8,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":2.1,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"얼어붙은 바람","pct":59.1,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":64.9,"entries":2,"skill":"글래시어 커터"},"new_s3_skills":[{"name":"혹한의 저주"},{"name":"별빛 분출"}],"new_s3_skills_desc":"혹한의 저주는 시간이 갈수록 강해지는 둔화 약화 효과를 걸고, 별빛 분출은 프리징 필드 위에서 간헐천을 터뜨립니다(마도 저항 비례).","patch_note":{"12_17":"북풍의 인도자 대미지가 120%, 나머지 스킬이 10% 올랐고, 흩날리는 서리의 피해 증가가 최종 피해량 증가(중첩당 4%)로 바뀌었습니다.","12_23":null},"skill_remodel":{"code":"456","text":"개조 456(대안 145),","confidence":"보통","status":"검증"},"engraving":{"text":"원소 > 소환 > 생존 > 강타.","confidence":"보통","status":"검증","s2_tags":["원소","소환","생존","강타"],"cheatsheet_1005":[{"name":"빙하 · 설원 · 북풍","engrave":"세공 원소 › 소환 › 생존 › 강타","mod":"개조 456","note":"정리 제보 · 09.07 개조와 같음"},{"name":"빙하 · 빙검 · 북풍","engrave":"세공 원소·소환 › 강타·생존","mod":"개조 145","note":"콘텐츠 무관 제보 · 빙검 13.6% 정정 145 개조 장신구는 빙하·빙검·북풍(영상 댓글 — 처음에 채용률 상위 설원으로 잘못 채움)"}]},"stats":{"text":"유행: 치7천 추7천 브7천, 기본: 치8천 추6천 브5천. 스위는 안 챙김.","confidence":"보통","status":"검증","s2":["연타 또는 강타 한쪽 6000 이상","스킬위력 5000","치명타 8000~10000","추가타(남는 스탯)"],"cheatsheet_1005":["추가타 7000~ · 치명타 9000~(최대) · 브레이크 5000 — 시즌 스킬 딜 지분이 낮아 스킬 위력을 빼는 추세"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":[]},"cycle":{"one_liner":"확인 중","confidence":null,"status":"확인 중","s2":["운용형(고정 사이클 없음) - 3스(공격력 증가, 15초) 켠 상태 유지하며 1스 빙검 우선, 브레이크(브익) 타이밍 놓치지 않기, 궁극기 쓰기 전 4스 미리 깔아두기","서리 자원을 궁 게이지·쿨감으로 전환, 북풍 6중첩 시 '북풍의 인도자' 발동","참고: '빙빙북' 세팅에서 422111로 시작하는 사례도 있음(정형화된 사이클은 아님)"],"cheatsheet_combos_1005":[{"when":"10월 오토+직접","combo":"자동 사용하되 4 ·2는 쿨마다 직접","note":"콤보 유지 + 칼바람 효과 유지","by":"알리사/아인리터"},{"when":"10월 정리","combo":"4 스 → 평 1 1 1 2 2 → 3 스(밤축) → 궁 → 1 5 1 1 1 1 1","note":"평11122로 패시브 6스택 예열·3스 서리 모으기 → 마지막에 6스택 털기 · 궁과 3스 순서는 바꿔도 됨","by":"라사/뽀당이 (정리)"}]},"artifact":{"text":"확인 중","confidence":null,"status":"확인 중"},"alternative":"카브락 매우 어려움 솔플: 광채 영밤 2침 용사 칼바람 서약.","source_url":["https://erinn.kr/runes?job=빙결술사","https://mabinogimobile.nipponhashi.com/ko/meta/frostmage/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"위엄·칼바람·무너진 경계 · 엠블럼은 제보 모두 해방(기갱은 빛바랜 별)","skills_1_6":["크리스탈 엣지","글래시어 커터","아이스 스파이크","프리징 필드","프로즌 오브","앱솔루트 제로"],"mods":"456|145","sg":"강타 원소 생존 소환 강타 원소 생존 소환","glance_1005":{"장신구":[["빙하","99.3%"],["설원","96.7%"],["북풍","88.0%"]],"방어구":[["위엄","74.2%"],["칼바람","71.3%"],["무너진 경계","70.0%"],["금 간 봉인","62.2%"],["서광","56.3%"]],"무기":[["바위 칼날","74.5%"]],"엠블럼":[["영원한 밤","65.9%"]]},"glance_extra_1005":{"무기":["신화 죽음 12.2%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"빙하","pct":"99.3%"},{"name":"설원","pct":"96.7%"},{"name":"북풍","pct":"88.0%"},{"name":"빙검","pct":"13.6%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"74.5%"},{"name":"광채","pct":"7.5%"},{"name":"죽음","pct":"12.2%"}],"엠블럼":[{"group":"엠블럼"},{"name":"영원한 밤","pct":"65.9%"},{"name":"해방","pct":"14.8%"}],"방어구":[{"group":"방어구"},{"name":"교차하는 사슬","pct":"35.5%"},{"name":"무너진 경계","pct":"70.0%"},{"name":"금 간 봉인","pct":"62.2%"},{"name":"위엄","pct":"74.2%"},{"name":"칼바람","pct":"71.3%"},{"name":"서광","pct":"56.3%"},{"name":"용 사냥꾼","pct":"15.1%"}]},"sets":[{"name":"빙하 · 설원 · 북풍","mod":"개조 456","sg":"강타 원소 생존 소환","engrave":"세공 원소 › 소환 › 생존 › 강타","note":"정리 제보 · 09.07 개조와 같음","by":"라사/뽀당이 (정리)"},{"name":"빙하 · 빙검 · 북풍","mod":"개조 145","sg":"강타 원소 생존 소환","engrave":"세공 원소·소환 › 강타·생존","note":"콘텐츠 무관 제보 · 빙검 13.6% 정정 145 개조 장신구는 빙하·빙검·북풍(영상 댓글 — 처음에 채용률 상위 설원으로 잘못 채움)","by":"알리사/아인리터"}],"content_sets":[{"ct":"콘텐츠 무관","we":"무기 바위 칼날 · 엠블럼 해방","armor":["오팔 성배","교차하는 사슬","위엄","칼바람","용 사냥꾼"],"note":"","by":"알리사/아인리터"}],"combos":[{"old":false,"when":"10월 오토+직접","combo":"자동 사용하되 4 ·2는 쿨마다 직접","note":"콤보 유지 + 칼바람 효과 유지","by":"알리사/아인리터"},{"old":false,"when":"10월 정리","combo":"4 스 → 평 1 1 1 2 2 → 3 스(밤축) → 궁 → 1 5 1 1 1 1 1","note":"평11122로 패시브 6스택 예열·3스 서리 모으기 → 마지막에 6스택 털기 · 궁과 3스 순서는 바꿔도 됨","by":"라사/뽀당이 (정리)"},{"old":true,"when":"09.07 기본","combo":"4 4 4 4 반복 → 궁 차면 6","note":"풀오토 중에도 적용 가능 · 콤보 강화 유지 시 피해 +10%(제보)","by":""}],"stat_goal":[{"text":"추가타 7000~ · 치명타 9000~(최대) · 브레이크 5000 — 시즌 스킬 딜 지분이 낮아 스킬 위력을 빼는 추세","by":["라사/뽀당이 (정리)"]}],"tips":[{"text":"스킬이 추가타로 맞으면 검은서리·동결 스택이 2배로 쌓인다는 제보","by":["라사/뽀당이 (정리)"]}],"vs_reports":[{"text":"엠블럼 1위 영원한 밤 65.9% — 제보 2건 모두 해방(기갱은 빛바랜 별)","by":[]}],"diff_note":"엠블럼 1위 영원한 밤 65.9% — 제보 2건 모두 해방(기갱은 빛바랜 별)","need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"빙하","v":99.1,"d":0.2,"new":false},{"r":"설원","v":95.5,"d":-0.8,"new":false},{"r":"얼어붙은 바람","v":64.9,"d":6.3,"new":false}],"방어구":[{"r":"위엄","v":37.7,"d":-15.8,"new":false},{"r":"칼바람","v":36.7,"d":-15.2,"new":false},{"r":"무너진 경계","v":32.6,"d":-14.5,"new":false},{"r":"용 사냥꾼","v":31.5,"d":-1.8,"new":false},{"r":"금 간 봉인","v":23.6,"d":-12.7,"new":false}],"무기":[{"r":"죽음","v":45.7,"d":-4.0,"new":false},{"r":"유령 용","v":11,"d":4.3,"new":false}],"엠블럼":[{"r":"영원한 밤","v":41.5,"d":-9.9,"new":false},{"r":"빛바랜 별","v":12,"d":0.3,"new":false}]},"line":"빙하 · 설원 · 얼어붙은 바람 — 굳힘 (3·4위 차이 33.0%p)"},"card_digest":{"combo":"4스→평 1-1-1-2-2→3스(밤축)→궁→1-5-1-1-1-1-1 · 오토+4·2 직접","content":"빙하·설원·북풍 개조 456(정리 제보) / 빙하·빙검·북풍 개조 145","pet":"확인 중 (시즌3 자료 없음)","patch":{"12_17":"북풍의 인도자 +120%·나머지 +10% · 흩날리는 서리 피해 증가 → 최종 피해량(중첩당 4%)"}}},"전격술사":{"job":"전격술사","slug":"lightningmage","role":"딜러","confidence":"높음","tags":["천옷","강타강화"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":40.3,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"계시+","grade":"전설","pct":22.1,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"죽음","grade":"신화","pct":12.4,"tags":[],"round_available":true,"dup":true},{"rank":4,"name":"유령 용","grade":"전설","pct":5.0,"tags":["고대"],"round_available":false},{"rank":5,"name":"타오르는 영광","grade":"전설","pct":3.1,"tags":[],"round_available":true},{"rank":6,"name":"망령 군마","grade":"전설","pct":2.7,"tags":["고대"],"round_available":false},{"rank":7,"name":"환영 까마귀","grade":"전설","pct":2.7,"tags":["고대"],"round_available":false},{"rank":8,"name":"급속 성장","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false},{"rank":9,"name":"계시+","grade":"전설","pct":1.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":10,"name":"돌비늘 독사","grade":"전설","pct":1.4,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":52.7,"tags":[],"entries":2},{"name":"계시+","grade":"전설","pct":23.5,"tags":["원형"],"entries":2},{"name":"유령 용","grade":"전설","pct":5.0,"tags":["고대"],"entries":1},{"name":"타오르는 영광","grade":"전설","pct":3.1,"tags":[],"entries":1},{"name":"망령 군마","grade":"전설","pct":2.7,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":2.7,"tags":["고대"],"entries":1},{"name":"급속 성장","grade":"전설","pct":1.8,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":1.4,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"금 간 봉인","grade":"전설","pct":65.0,"tags":[],"round_available":true},{"rank":2,"name":"무너진 경계","grade":"전설","pct":55.2,"tags":[],"round_available":true},{"rank":3,"name":"뼈 인장","grade":"전설","pct":48.8,"tags":[],"round_available":true},{"rank":4,"name":"봉인술사","grade":"전설","pct":44.6,"tags":[],"round_available":true},{"rank":5,"name":"용 사냥꾼","grade":"신화","pct":34.6,"tags":[],"round_available":true},{"rank":6,"name":"바다뱀+","grade":"전설","pct":25.4,"tags":["원형"],"round_available":true},{"rank":7,"name":"계승자","grade":"전설","pct":22.7,"tags":[],"round_available":true},{"rank":8,"name":"오팔 성배","grade":"전설","pct":16.9,"tags":[],"round_available":false},{"rank":9,"name":"첫 번째 서약","grade":"전설","pct":14.4,"tags":[],"round_available":true},{"rank":10,"name":"무한한 탐욕","grade":"전설","pct":13.8,"tags":[],"round_available":true}],"merged":[{"name":"금 간 봉인","grade":"전설","pct":65.0,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":55.2,"tags":[],"entries":1},{"name":"뼈 인장","grade":"전설","pct":48.8,"tags":[],"entries":1},{"name":"봉인술사","grade":"전설","pct":44.6,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":34.6,"tags":[],"entries":1},{"name":"바다뱀+","grade":"전설","pct":25.4,"tags":["원형"],"entries":1},{"name":"계승자","grade":"전설","pct":22.7,"tags":[],"entries":1},{"name":"오팔 성배","grade":"전설","pct":16.9,"tags":[],"entries":1},{"name":"첫 번째 서약","grade":"전설","pct":14.4,"tags":[],"entries":1},{"name":"무한한 탐욕","grade":"전설","pct":13.8,"tags":[],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"폭풍우+","grade":"전설","pct":91.1,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"섬광+","grade":"전설","pct":90.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"무한한 힘","grade":"전설","pct":60.5,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"무한한 힘","grade":"전설","pct":22.2,"tags":["신규"],"round_available":false,"dup":true},{"rank":5,"name":"도관+","grade":"전설","pct":14.4,"tags":["원형"],"round_available":true},{"rank":6,"name":"섬광+","grade":"전설","pct":5.1,"tags":["원형"],"round_available":true,"dup":true},{"rank":7,"name":"폭풍우+","grade":"전설","pct":3.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"천둥+","grade":"전설","pct":2.6,"tags":["원형"],"round_available":true},{"rank":9,"name":"환기+","grade":"전설","pct":2.1,"tags":["원형"],"round_available":true},{"rank":10,"name":"방전+","grade":"전설","pct":1.6,"tags":["원형"],"round_available":true}],"merged":[{"name":"섬광+","grade":"전설","pct":95.3,"tags":["원형"],"entries":2},{"name":"폭풍우+","grade":"전설","pct":94.4,"tags":["원형"],"entries":2},{"name":"무한한 힘","grade":"전설","pct":82.7,"tags":["신규"],"entries":2},{"name":"도관+","grade":"전설","pct":14.4,"tags":["원형"],"entries":1},{"name":"천둥+","grade":"전설","pct":2.6,"tags":["원형"],"entries":1},{"name":"환기+","grade":"전설","pct":2.1,"tags":["원형"],"entries":1},{"name":"방전+","grade":"전설","pct":1.6,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"영원한 밤","grade":"전설","pct":46.8,"tags":[],"round_available":true},{"rank":2,"name":"빛바랜 별","grade":"전설","pct":26.1,"tags":[],"round_available":true},{"rank":3,"name":"위대함","grade":"전설","pct":11.9,"tags":[],"round_available":true},{"rank":4,"name":"다섯 번째 계절","grade":"전설","pct":3.1,"tags":["고대"],"round_available":false},{"rank":5,"name":"변덕스러운 각인","grade":"전설","pct":2.3,"tags":["고대"],"round_available":false},{"rank":6,"name":"과격한 각인","grade":"전설","pct":2.0,"tags":["고대"],"round_available":false},{"rank":7,"name":"결의에 찬 각인","grade":"전설","pct":1.9,"tags":["고대"],"round_available":false},{"rank":8,"name":"축복받은 각인","grade":"전설","pct":1.5,"tags":["고대"],"round_available":false},{"rank":9,"name":"간교한 각인","grade":"전설","pct":1.1,"tags":["고대"],"round_available":false},{"rank":10,"name":"흉포한 각인","grade":"전설","pct":1.0,"tags":["고대"],"round_available":false}],"merged":[{"name":"영원한 밤","grade":"전설","pct":46.8,"tags":[],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":26.1,"tags":[],"entries":1},{"name":"위대함","grade":"전설","pct":11.9,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":3.1,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.3,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":2.0,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":1.9,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":1.5,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":1.1,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":1.0,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"무한한 힘","pct":60.5,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":82.7,"entries":2,"skill":"갈래 번개"},"new_s3_skills":[{"name":"과전류"},{"name":"번갯불"}],"new_s3_skills_desc":"과전류는 과충전 중 채널링 스킬로 과충전 중첩을 더 쌓고, 번갯불은 차지 스킬의 차지 단계만큼 채널링 스킬에 추가 피해를 붙입니다(마도 저항 비례, 과충전 영향 없음).","patch_note":{"12_17":"밸런스 조정이 없습니다.","12_23":null},"skill_remodel":{"code":"245","text":"개조 245,","confidence":"보통","status":"검증"},"engraving":{"text":"원소 > 강타 > 보조.","confidence":"보통","status":"검증","s2_tags":["원소","강타","보조","방해","보조쿨"],"cheatsheet_1005":[{"name":"섬광 · 폭풍우 · 도관","engrave":"세공 원소 › 강타 › 보조","mod":"개조 245","note":"기본 — 낙뢰(1번)를 안 쓰는 걸 목표로 해서 2·4·5 고정"},{"name":"환기 · 섬광 · 폭풍우","engrave":"","mod":"","note":"예열 없이 바로 딜(어비스 1브컷) · 5번까지 오토로 켤 때 — 폭풍우 대신 천둥·장막도"}]},"stats":{"text":"강타 5000 · 치명 8000.","confidence":"미확인","status":"참고(미확인)","s2":["치명타 8000~10000","추가타 3900 이상","강타 5000","여유 스탯은 브레이크"],"cheatsheet_1005":["강타는 5000까지 — 프록 확률이 오른다"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":[]},"cycle":{"one_liner":"정해진 콤보 대신 19스택 궁극기를 브레이크에 맞춤.","confidence":"보통","status":"검증","s2":["⚠️ 사이클 미정립 상태(작성자 본인이 직접 밝힘, 시즌2 재검증 필요): 5 444 2 3 1로 시작, 불(과충전 트리거) 들어올 때마다 1스, 과충전 끝나기 직전에 불이면 5스","불 들어오고 안 들어오고에 따라 사이클이 크게 바뀌어서 상황 판단(센스) 비중이 큼","과충전 스택 유지가 핵심 자원 관리, 벼락(단일 폭딜)/천둥(스택)/방전(광역) 세팅별로 운용이 다름"],"cheatsheet_combos_1005":[{"when":"10월 시작","combo":"5 (과충전) → 4 4 (폭풍우 즉시) → 2 → 3 (도관 디버프)","note":"2·3을 끊지 않으면 1·4·5 마나 소모 없음·강화 프록, 1·4·5를 끝까지 쓰면 2·3 쿨 회복(시즌 스킬로 30→50%)","by":"익명"},{"when":"10월 궁극기","combo":"19스택 이상이 이상적 · 실전은 15~20스택에서 넉넉하게","note":"과충전 시간이 0.5초 남았을 때 누르면 3스택 궁 · 궁 모션 6~7초 고려","by":"익명"},{"when":"10월 궁 중","combo":"프록 5 풀차징 > 2 최대한 > 3으로 프록 찾기 > 1 · 4","note":"","by":"익명"},{"when":"10월 환기","combo":"궁 게이지 확인(비약) → 2 · 3 풀채널링 → 과충전 풀채널링 12스택 → 궁 → 15스택 딜","note":"과충전은 반드시 풀채널링(3→6→9→12)","by":"익명"},{"when":"10월 반오토","combo":"2 · 3 만 어시스트, 5 · 1 ·4는 직접","note":"일반 사냥터는 어시 끄고 평타 · 폭풍우+4번만 켜기","by":"익명"}]},"artifact":{"text":"치명 추가타 마력3, 분쇄 추가타 강타 마력2, 또는 분쇄 추가타 조화 신속2.","confidence":"미확인","status":"참고(미확인)"},"alternative":"스카스는 숲 길잡이 권장.","source_url":["https://erinn.kr/runes?job=전격술사","https://mabinogimobile.nipponhashi.com/ko/meta/lightningmage/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"섬광·폭풍우·도관, 개조 2·4·5 · 정해진 콤보 대신 19스택 궁극기·프록 고리","skills_1_6":["낙뢰","전자기 폭풍","갈래 번개","플라즈마 망토","과충전","초월"],"mods":"245|","sg":"강타 보조 원소 ","glance_1005":{"장신구":[["섬광","97.2%"],["폭풍우","89.6%"],["도관","89.4%"]],"방어구":[["봉인술사","67.1%"],["금 간 봉인","56.7%"],["무너진 경계","44.6%"],["오팔 성배","39.7%"],["무한한 탐욕","38.8%"]],"무기":[["계시","57.5%"],["타오르는 영광","22.1%"]],"엠블럼":[["영원한 밤","55.9%"],["위대함","26.3%"]]},"glance_extra_1005":{"무기":["신화 죽음 10.6%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"섬광","pct":"97.2%"},{"name":"폭풍우","pct":"89.6%"},{"name":"도관","pct":"89.4%"}],"무기":[{"group":"무기"},{"name":"계시","pct":"57.5%"},{"name":"타오르는 영광","pct":"22.1%"},{"name":"죽음","pct":"10.6%"}],"엠블럼":[{"group":"엠블럼"},{"name":"영원한 밤","pct":"55.9%"},{"name":"위대함","pct":"26.3%"},{"name":"빛바랜 별","pct":"15.4%"}],"방어구":[{"group":"방어구"},{"name":"첫 번째 서약","pct":"32.9%"},{"name":"금 간 봉인","pct":"56.7%"},{"name":"무너진 경계","pct":"44.6%"},{"name":"흐릿한 형상","pct":"31.7%"},{"name":"별바라기","pct":"30.9%"},{"name":"봉인술사","pct":"67.1%"},{"name":"오팔 성배","pct":"39.7%"},{"name":"무한한 탐욕","pct":"38.8%"},{"name":"계승자","pct":"26.7%"},{"name":"용 사냥꾼","pct":"11.8%"}]},"sets":[{"name":"섬광 · 폭풍우 · 도관","mod":"개조 245","sg":"강타 보조 원소","engrave":"세공 원소 › 강타 › 보조","note":"기본 — 낙뢰(1번)를 안 쓰는 걸 목표로 해서 2·4·5 고정","by":"익명"},{"name":"환기 · 섬광 · 폭풍우","mod":"","sg":"","engrave":"","note":"예열 없이 바로 딜(어비스 1브컷) · 5번까지 오토로 켤 때 — 폭풍우 대신 천둥·장막도","by":"익명"}],"content_sets":[],"combos":[{"old":false,"when":"10월 시작","combo":"5 (과충전) → 4 4 (폭풍우 즉시) → 2 → 3 (도관 디버프)","note":"2·3을 끊지 않으면 1·4·5 마나 소모 없음·강화 프록, 1·4·5를 끝까지 쓰면 2·3 쿨 회복(시즌 스킬로 30→50%)","by":"익명"},{"old":false,"when":"10월 궁극기","combo":"19스택 이상이 이상적 · 실전은 15~20스택에서 넉넉하게","note":"과충전 시간이 0.5초 남았을 때 누르면 3스택 궁 · 궁 모션 6~7초 고려","by":"익명"},{"old":false,"when":"10월 궁 중","combo":"프록 5 풀차징 > 2 최대한 > 3으로 프록 찾기 > 1 · 4","note":"","by":"익명"},{"old":false,"when":"10월 환기","combo":"궁 게이지 확인(비약) → 2 · 3 풀채널링 → 과충전 풀채널링 12스택 → 궁 → 15스택 딜","note":"과충전은 반드시 풀채널링(3→6→9→12)","by":"익명"},{"old":false,"when":"10월 반오토","combo":"2 · 3 만 어시스트, 5 · 1 ·4는 직접","note":"일반 사냥터는 어시 끄고 평타 · 폭풍우+4번만 켜기","by":"익명"},{"old":true,"when":"09.07 정형 콤보 없음","combo":"상황 대응형 — 그때그때 맞춰 사용(제보)","note":"고정 사이클 제보 없음","by":""}],"stat_goal":[{"text":"강타는 5000까지 — 프록 확률이 오른다","by":["익명"]}],"tips":[{"text":"밤의 축복은 과충전 10스택 이상에서 스킬을 쓰면 켜진다 — 19스택 궁과 어긋나기 쉬움","by":["익명"]}],"vs_reports":[],"diff_note":null,"need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"섬광","v":95.3,"d":0.5,"new":false},{"r":"폭풍우","v":94.4,"d":2.5,"new":false},{"r":"무한한 힘","v":82.7,"d":24.2,"new":false}],"방어구":[{"r":"금 간 봉인","v":65.5,"d":-1.6,"new":false},{"r":"무너진 경계","v":55.6,"d":4.5,"new":false},{"r":"뼈 인장","v":49.5,"d":29.6,"new":false},{"r":"봉인술사","v":44.8,"d":-20.9,"new":false},{"r":"용 사냥꾼","v":35.7,"d":6.6,"new":false}],"무기":[{"r":"죽음","v":52.7,"d":16.3,"new":false},{"r":"계시","v":23.5,"d":-17.4,"new":false}],"엠블럼":[{"r":"영원한 밤","v":47,"d":-8.1,"new":false},{"r":"빛바랜 별","v":26.2,"d":10.0,"new":false}]},"line":"섬광 · 폭풍우 · 무한한 힘 — 굳힘 (3·4위 차이 68.1%p)"},"card_digest":{"combo":"궁 게이지 19스택 이상 목표 · 프록 5 풀차징 > 2 > 3 > 1·4","content":"섬광·폭풍우·도관 개조 245 / 환기·섬광·폭풍우(1브컷)","pet":"확인 중 (시즌3 자료 없음)","patch":{"12_17":"밸런스 조정 없음"}}},"힐러":{"job":"힐러","slug":"healer","role":"서포터","confidence":"높음","tags":["천옷","스킬위력"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":35.3,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":13.9,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"망령 군마","grade":"전설","pct":11.8,"tags":["고대"],"round_available":false},{"rank":4,"name":"바위 칼날","grade":"전설","pct":8.4,"tags":[],"round_available":true},{"rank":5,"name":"유령 용","grade":"전설","pct":5.4,"tags":["고대"],"round_available":false},{"rank":6,"name":"부식","grade":"전설","pct":4.0,"tags":["고대"],"round_available":false},{"rank":7,"name":"급속 성장","grade":"전설","pct":3.7,"tags":["고대"],"round_available":false},{"rank":8,"name":"무거운 일격","grade":"전설","pct":2.6,"tags":["고대"],"round_available":false},{"rank":9,"name":"핏빛 사냥개","grade":"전설","pct":2.6,"tags":["고대"],"round_available":false},{"rank":10,"name":"그림자 거미","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":49.2,"tags":[],"entries":2},{"name":"망령 군마","grade":"전설","pct":11.8,"tags":["고대"],"entries":1},{"name":"바위 칼날","grade":"전설","pct":8.4,"tags":[],"entries":1},{"name":"유령 용","grade":"전설","pct":5.4,"tags":["고대"],"entries":1},{"name":"부식","grade":"전설","pct":4.0,"tags":["고대"],"entries":1},{"name":"급속 성장","grade":"전설","pct":3.7,"tags":["고대"],"entries":1},{"name":"무거운 일격","grade":"전설","pct":2.6,"tags":["고대"],"entries":1},{"name":"핏빛 사냥개","grade":"전설","pct":2.6,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":1.8,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"긍지","grade":"전설","pct":49.7,"tags":[],"round_available":true},{"rank":2,"name":"교차하는 사슬","grade":"전설","pct":40.3,"tags":[],"round_available":true},{"rank":3,"name":"용 사냥꾼","grade":"신화","pct":33.8,"tags":[],"round_available":true},{"rank":4,"name":"금 간 봉인","grade":"전설","pct":33.5,"tags":[],"round_available":true},{"rank":5,"name":"무너진 경계","grade":"전설","pct":29.8,"tags":[],"round_available":true},{"rank":6,"name":"마지막 겨울","grade":"전설","pct":16.1,"tags":["고대"],"round_available":false},{"rank":7,"name":"여름","grade":"전설","pct":14.1,"tags":["고대"],"round_available":false},{"rank":8,"name":"신성","grade":"전설","pct":13.3,"tags":["고대"],"round_available":false},{"rank":9,"name":"스치는 가을","grade":"전설","pct":12.1,"tags":["고대"],"round_available":false},{"rank":10,"name":"이면","grade":"전설","pct":12.1,"tags":["고대"],"round_available":false}],"merged":[{"name":"긍지","grade":"전설","pct":49.7,"tags":[],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":40.3,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":33.8,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":33.5,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":29.8,"tags":[],"entries":1},{"name":"마지막 겨울","grade":"전설","pct":16.1,"tags":["고대"],"entries":1},{"name":"여름","grade":"전설","pct":14.1,"tags":["고대"],"entries":1},{"name":"신성","grade":"전설","pct":13.3,"tags":["고대"],"entries":1},{"name":"스치는 가을","grade":"전설","pct":12.1,"tags":["고대"],"entries":1},{"name":"이면","grade":"전설","pct":12.1,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"가호+","grade":"전설","pct":67.7,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"물결+","grade":"전설","pct":66.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"영광","grade":"전설","pct":57.4,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"광륜+","grade":"전설","pct":50.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":5,"name":"가호+","grade":"전설","pct":27.1,"tags":["원형"],"round_available":true,"dup":true},{"rank":6,"name":"물결+","grade":"전설","pct":12.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":7,"name":"고동침+","grade":"전설","pct":5.4,"tags":["원형"],"round_available":true},{"rank":8,"name":"영광","grade":"전설","pct":4.7,"tags":["신규"],"round_available":false,"dup":true},{"rank":9,"name":"광륜+","grade":"전설","pct":1.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":10,"name":"억압+","grade":"전설","pct":0.9,"tags":["원형"],"round_available":true}],"merged":[{"name":"가호+","grade":"전설","pct":94.8,"tags":["원형"],"entries":2},{"name":"물결+","grade":"전설","pct":78.5,"tags":["원형"],"entries":2},{"name":"영광","grade":"전설","pct":62.1,"tags":["신규"],"entries":2},{"name":"광륜+","grade":"전설","pct":52.8,"tags":["원형"],"entries":2},{"name":"고동침+","grade":"전설","pct":5.4,"tags":["원형"],"entries":1},{"name":"억압+","grade":"전설","pct":0.9,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"해방","grade":"전설","pct":48.2,"tags":[],"round_available":true},{"rank":2,"name":"영원한 밤","grade":"전설","pct":16.0,"tags":[],"round_available":true},{"rank":3,"name":"다섯 번째 계절","grade":"전설","pct":5.3,"tags":["고대"],"round_available":false},{"rank":4,"name":"과격한 각인","grade":"전설","pct":3.6,"tags":["고대"],"round_available":false},{"rank":5,"name":"간교한 각인","grade":"전설","pct":3.5,"tags":["고대"],"round_available":false},{"rank":6,"name":"결의에 찬 각인","grade":"전설","pct":3.5,"tags":["고대"],"round_available":false},{"rank":7,"name":"축복받은 각인","grade":"전설","pct":3.4,"tags":["고대"],"round_available":false},{"rank":8,"name":"태초","grade":"전설","pct":3.4,"tags":[],"round_available":true},{"rank":9,"name":"흉포한 각인","grade":"전설","pct":3.2,"tags":["고대"],"round_available":false},{"rank":10,"name":"변덕스러운 각인","grade":"전설","pct":2.6,"tags":["고대"],"round_available":false}],"merged":[{"name":"해방","grade":"전설","pct":48.2,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":16.0,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":5.3,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":3.6,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":3.5,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":3.5,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":3.4,"tags":["고대"],"entries":1},{"name":"태초","grade":"전설","pct":3.4,"tags":[],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":3.2,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.6,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"영광","pct":57.4,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":62.1,"entries":2,"skill":"팬텀 페인"},"new_s3_skills":[{"name":"열망"},{"name":"별부름이"}],"new_s3_skills_desc":"열망은 소생 중첩이 최대일 때 일정 시간 줄지 않게 하고, 별부름이는 전투 중 주기적으로 빛무리를 떨어뜨려 아군을 회복하거나 적에게 피해를 줍니다.","patch_note":{"12_17":"루미너스 샤드 대미지가 20%, 밤의 수호물이 50%, 나머지 스킬이 10% 올랐고, 빛의 결정을 주는 스킬에 래디언트 오브와 별부름이 추가됐습니다.","12_23":null},"skill_remodel":{"code":"345","text":"개조 345,","confidence":"높음","status":"검증"},"engraving":{"text":"연보소 > 연보보 > 연보연 > 연보강.","confidence":"높음","status":"검증","s2_tags":["보조","보조쿨","연타","강타","소환"],"cheatsheet_1005":[{"name":"광륜 · 가호 · 물결","engrave":"세공 보조·연타 › 보조쿨·소환","mod":"개조 345","note":"개조는 09.07 세팅(10월 제보에 개조 없음) · 세공은 10월 제보도 같은 쪽 — 보조 쿨감 1~2줄 + 나머지는 보조·연타·소환 피해"},{"name":"가호 · 물결 · 억압","engrave":"","mod":"","note":"나이트메어 드릴 — 평소 가호·물결·광륜에서 광륜 대신 억압"}]},"stats":{"text":"추가타 4,000 · 브레이크 3,000 · 스킬 위력 3,000.","confidence":"미확인","status":"참고(미확인)","s2":["스킬위력 5000(음식+파티효과 포함)","치명타 8000 내외","추가타(소생 40스택 유지)","연타(나머지 값)","참고(다른 세팅가이드): 추가타는 구체적으로 4000 이상 권장"],"cheatsheet_1005":[]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":[]},"cycle":{"one_liner":"확인 중","confidence":null,"status":"확인 중","s2":["기본: 51433 433 (반복)","5스, 4스는 콜 돌아올 때마다 3스 쓰기 전에 사용","⚠️ 시즌2 재검증 필요 (위 사이클은 이전 세션에 확보된 자료 기준, 시즌2 최신 확인 안 됨)"],"cheatsheet_combos_1005":[{"when":"10월 딜힐러","combo":"1 3 4 3 5","note":"4 → 3 순서로 자주, 5는 폭딜 때만, 쿨이 빌 때 1·2","by":"익명"}]},"artifact":{"text":"평소 순수 기교 연타3 / 나메 순수 기교 분쇄 강타 연타 / 어비스 순수 기교 강인함 분쇄 연타.","confidence":"미확인","status":"참고(미확인)"},"alternative":null,"source_url":["https://erinn.kr/runes?job=힐러","https://mabinogimobile.nipponhashi.com/ko/meta/healer/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"긍지·교차하는 사슬·무너진 경계 고정 · 엠블럼은 침식 3개 이상이면 영원한 밤, 아니면 해방(제보)","skills_1_6":["라이프 링크","팬텀 페인","생명의 고동","프로텍션","서먼 루미너스","윙 오브 엔젤"],"mods":"345","sg":"보조쿨 연타 보조 소환","glance_1005":{"장신구":[["광륜","98.4%"],["가호","96.9%"],["물결","88.8%"]],"방어구":[["긍지","84.1%"],["교차하는 사슬","74.4%"],["금 간 봉인","64.2%"],["무너진 경계","57.4%"],["승전","32.6%"]],"무기":[["바위 칼날","75.6%"]],"엠블럼":[["해방","58.9%"],["영원한 밤","31.6%"]]},"glance_extra_1005":{"무기":["신화 죽음 13.2%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"광륜","pct":"98.4%"},{"name":"가호","pct":"96.9%"},{"name":"물결","pct":"88.8%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"75.6%"},{"name":"죽음","pct":"13.2%"}],"엠블럼":[{"group":"엠블럼"},{"name":"해방","pct":"58.9%"},{"name":"영원한 밤","pct":"31.6%"}],"방어구":[{"group":"방어구"},{"name":"교차하는 사슬","pct":"74.4%"},{"name":"금 간 봉인","pct":"64.2%"},{"name":"무너진 경계","pct":"57.4%"},{"name":"긍지","pct":"84.1%"},{"name":"승전","pct":"32.6%"},{"name":"용 사냥꾼","pct":"16.9%"}]},"sets":[{"name":"광륜 · 가호 · 물결","mod":"개조 345","sg":"보조쿨 연타 보조 소환","engrave":"세공 보조·연타 › 보조쿨·소환","note":"개조는 09.07 세팅(10월 제보에 개조 없음) · 세공은 10월 제보도 같은 쪽 — 보조 쿨감 1~2줄 + 나머지는 보조·연타·소환 피해","by":""},{"name":"가호 · 물결 · 억압","mod":"","sg":"","engrave":"","note":"나이트메어 드릴 — 평소 가호·물결·광륜에서 광륜 대신 억압","by":"익명"}],"content_sets":[{"ct":"콘텐츠 무관","we":"무기 바위 칼날 · 엠블럼 영원한 밤","armor":["긍지","별바라기","얼음 발톱","무너진 경계","금 간 봉인"],"note":"장신구 가호·광륜·물결 · 서먼 루미너스(각성 트리거)를 브레이크에 맞추기 어려움 — 1브는 되지만 2·3브는 어긋나고 힐링기도 봉인해야 함 → 높은 치명·추가타로 안정 딜·파티 유지 · 추가타가 1회에서 2회까지 늘어 추가타 투자도 방법","by":"메이븐/Deity"},{"ct":"평소","we":"엠블럼 영원한 밤 / 해방","armor":["긍지","교차하는 사슬","끓는 피","무너진 경계","금 간 봉인"],"note":"엠블럼은 침식 룬 3개 이상이면 영원한 밤, 아니면 해방(아래 익명 제보 세팅 공통) · 나이트메어 드릴은 금 간 봉인 대신 아귀","by":"익명"},{"ct":"힐 중심","we":"엠블럼 영원한 밤 / 해방","armor":["긍지","비늘 덮인 현자","교차하는 사슬","무너진 경계","별바라기"],"note":"","by":"익명"},{"ct":"오팔 성배(레이드 룬) 채용","we":"무기 바위 칼날 · 엠블럼 영원한 밤 / 해방","armor":["긍지","오팔 성배","교차하는 사슬","무너진 경계","별바라기"],"note":"","by":"익명"},{"ct":"용 사냥꾼 채용","we":"엠블럼 영원한 밤 / 해방","armor":["긍지","금 간 봉인","무너진 경계","교차하는 사슬","용 사냥꾼"],"note":"","by":"익명"},{"ct":"무형 채용","we":"엠블럼 영원한 밤 / 해방","armor":["긍지","무너진 경계","교차하는 사슬","무형","날 선 적의"],"note":"","by":"익명"}],"combos":[{"old":false,"when":"10월 딜힐러","combo":"1 3 4 3 5","note":"4 → 3 순서로 자주, 5는 폭딜 때만, 쿨이 빌 때 1·2","by":"익명"},{"old":true,"when":"09.07 브레이크","combo":"3 3 4 5 1 3","note":"","by":""},{"old":true,"when":"09.07 기본","combo":"입장 후 1 (링크) 확인 → 4 3 5 → 궁 차면 궁","note":"","by":""},{"old":true,"when":"09.07 기본","combo":"1 (링크) → 3 3 4 5 1 3 / 브레이크 때 치비 → 5 4 1 → 궁","note":"","by":""}],"stat_goal":[],"tips":[{"text":"증폭은 치명타·연타·추가타로 2줄 합이 100을 넘게","by":["익명"]},{"text":"팔라딘 아티팩트: 평소 순수·기교·연타·연타·연타 / 나이트메어 순수·기교·분쇄·강타·연타 / 어비스 순수·기교·강인함·분쇄·연타","by":["익명"]},{"text":"나이트메어 드릴 레벨업 보너스 카드는 난타 대신 강격","by":["익명"]}],"vs_reports":[{"text":"엠블럼은 제보 3건이 갈린다 — 침식 룬 3개 이상이면 영원한 밤, 아니면 해방(익명) · 영원한 밤(메이븐/Deity) · 해방 또는 태초(던컨/금일) — 채용률 해방 58.9 · 영원한 밤 31.6","by":[]},{"text":"영상 댓글: 무기 죽음이면 치확이 모자라 영원한 밤","by":[]}],"diff_note":"엠블럼은 제보 3건이 갈린다 — 침식 룬 3개 이상이면 영원한 밤, 아니면 해방(익명) · 영원한 밤(메이븐/Deity) · 해방 또는 태초(던컨/금일) — 채용률 해방 58.9 · 영원한 밤 31.6","need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"가호","v":94.8,"d":1.6,"new":false},{"r":"물결","v":78.5,"d":-4.4,"new":false},{"r":"영광","v":62.1,"d":17.4,"new":false}],"방어구":[{"r":"긍지","v":51,"d":-18.5,"new":false},{"r":"교차하는 사슬","v":40.3,"d":-18.8,"new":false},{"r":"용 사냥꾼","v":34.8,"d":-0.1,"new":false},{"r":"금 간 봉인","v":33.5,"d":-11.4,"new":false},{"r":"무너진 경계","v":30,"d":-19,"new":false}],"무기":[{"r":"죽음","v":49.2,"d":-0.4,"new":false},{"r":"망령 군마","v":11.8,"d":5.5,"new":false}],"엠블럼":[{"r":"해방","v":48.5,"d":-7.6,"new":false},{"r":"영원한 밤","v":16.5,"d":-1.4,"new":false}]},"line":"가호 · 물결 · 영광 — 경합 (3·4위 차이 9.3%p)"},"card_digest":{"combo":"딜힐러 1-3-4-3-5","content":"광륜·가호·물결 개조 345 / 나메 가호·물결·억압","pet":"확인 중 (시즌3 자료 없음)","patch":{"12_17":"루미너스 샤드 +20%·밤의 수호물 +50%·나머지 +10% · 빛의 결정 스킬에 래디언트 오브·별부름 추가"}}},"사제":{"job":"사제","slug":"priest","role":"하이브리드","confidence":"보통","tags":["천옷","강타강화"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":37.7,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":15.8,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"바위 칼날","grade":"전설","pct":9.0,"tags":[],"round_available":true},{"rank":4,"name":"유령 용","grade":"전설","pct":8.9,"tags":["고대"],"round_available":false},{"rank":5,"name":"환영 까마귀","grade":"전설","pct":5.1,"tags":["고대"],"round_available":false},{"rank":6,"name":"망령 군마","grade":"전설","pct":4.3,"tags":["고대"],"round_available":false},{"rank":7,"name":"돌비늘 독사","grade":"전설","pct":2.7,"tags":["고대"],"round_available":false},{"rank":8,"name":"그림자 거미","grade":"전설","pct":2.5,"tags":["고대"],"round_available":false},{"rank":9,"name":"비틀린 송곳니","grade":"전설","pct":2.1,"tags":["고대"],"round_available":false},{"rank":10,"name":"계시+","grade":"전설","pct":1.7,"tags":["원형"],"round_available":true}],"merged":[{"name":"죽음","grade":"신화","pct":53.5,"tags":[],"entries":2},{"name":"바위 칼날","grade":"전설","pct":9.0,"tags":[],"entries":1},{"name":"유령 용","grade":"전설","pct":8.9,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":5.1,"tags":["고대"],"entries":1},{"name":"망령 군마","grade":"전설","pct":4.3,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":2.7,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":2.5,"tags":["고대"],"entries":1},{"name":"비틀린 송곳니","grade":"전설","pct":2.1,"tags":["고대"],"entries":1},{"name":"계시+","grade":"전설","pct":1.7,"tags":["원형"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"뼈 인장","grade":"전설","pct":71.6,"tags":[],"round_available":true},{"rank":2,"name":"긍지","grade":"전설","pct":64.1,"tags":[],"round_available":true},{"rank":3,"name":"무너진 경계","grade":"전설","pct":53.8,"tags":[],"round_available":true},{"rank":4,"name":"칼바람","grade":"전설","pct":44.2,"tags":[],"round_available":true},{"rank":5,"name":"용 사냥꾼","grade":"신화","pct":25.0,"tags":[],"round_available":true},{"rank":6,"name":"무한한 탐욕","grade":"전설","pct":12.9,"tags":[],"round_available":true},{"rank":7,"name":"이면","grade":"전설","pct":10.9,"tags":["고대"],"round_available":false},{"rank":8,"name":"마지막 겨울","grade":"전설","pct":10.3,"tags":["고대"],"round_available":false},{"rank":9,"name":"오팔 성배","grade":"전설","pct":10.3,"tags":[],"round_available":false},{"rank":10,"name":"금 간 봉인","grade":"전설","pct":10.2,"tags":[],"round_available":true}],"merged":[{"name":"뼈 인장","grade":"전설","pct":71.6,"tags":[],"entries":1},{"name":"긍지","grade":"전설","pct":64.1,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":53.8,"tags":[],"entries":1},{"name":"칼바람","grade":"전설","pct":44.2,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":25.0,"tags":[],"entries":1},{"name":"무한한 탐욕","grade":"전설","pct":12.9,"tags":[],"entries":1},{"name":"이면","grade":"전설","pct":10.9,"tags":["고대"],"entries":1},{"name":"마지막 겨울","grade":"전설","pct":10.3,"tags":["고대"],"entries":1},{"name":"오팔 성배","grade":"전설","pct":10.3,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":10.2,"tags":[],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"집행+","grade":"전설","pct":86.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"심판+","grade":"전설","pct":68.8,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"성전+","grade":"전설","pct":59.0,"tags":["원형"],"round_available":true},{"rank":4,"name":"빛나는 손길","grade":"전설","pct":28.2,"tags":["신규"],"round_available":false,"dup":true},{"rank":5,"name":"심판+","grade":"전설","pct":28.0,"tags":["원형"],"round_available":true,"dup":true},{"rank":6,"name":"날개+","grade":"전설","pct":10.3,"tags":["원형"],"round_available":true},{"rank":7,"name":"집행+","grade":"전설","pct":6.0,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"결속+","grade":"전설","pct":4.5,"tags":["원형"],"round_available":true},{"rank":9,"name":"빛나는 손길","grade":"전설","pct":1.6,"tags":["신규"],"round_available":false,"dup":true},{"rank":10,"name":"축복+","grade":"전설","pct":1.3,"tags":["원형"],"round_available":true}],"merged":[{"name":"심판+","grade":"전설","pct":96.8,"tags":["원형"],"entries":2},{"name":"집행+","grade":"전설","pct":92.3,"tags":["원형"],"entries":2},{"name":"성전+","grade":"전설","pct":59.0,"tags":["원형"],"entries":1},{"name":"빛나는 손길","grade":"전설","pct":29.8,"tags":["신규"],"entries":2},{"name":"날개+","grade":"전설","pct":10.3,"tags":["원형"],"entries":1},{"name":"결속+","grade":"전설","pct":4.5,"tags":["원형"],"entries":1},{"name":"축복+","grade":"전설","pct":1.3,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"위대함","grade":"전설","pct":64.3,"tags":[],"round_available":true},{"rank":2,"name":"영원한 밤","grade":"전설","pct":11.8,"tags":[],"round_available":true},{"rank":3,"name":"과격한 각인","grade":"전설","pct":3.4,"tags":["고대"],"round_available":false},{"rank":4,"name":"다섯 번째 계절","grade":"전설","pct":3.4,"tags":["고대"],"round_available":false},{"rank":5,"name":"축복받은 각인","grade":"전설","pct":3.0,"tags":["고대"],"round_available":false},{"rank":6,"name":"변덕스러운 각인","grade":"전설","pct":2.4,"tags":["고대"],"round_available":false},{"rank":7,"name":"결의에 찬 각인","grade":"전설","pct":2.3,"tags":["고대"],"round_available":false},{"rank":8,"name":"빛바랜 별","grade":"전설","pct":2.2,"tags":[],"round_available":true},{"rank":9,"name":"흉포한 각인","grade":"전설","pct":2.1,"tags":["고대"],"round_available":false},{"rank":10,"name":"간교한 각인","grade":"전설","pct":1.7,"tags":["고대"],"round_available":false}],"merged":[{"name":"위대함","grade":"전설","pct":64.3,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":11.8,"tags":[],"entries":1},{"name":"과격한 각인","grade":"전설","pct":3.4,"tags":["고대"],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":3.4,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":3.0,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.4,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":2.3,"tags":["고대"],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":2.2,"tags":[],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":2.1,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":1.7,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"빛나는 손길","pct":28.2,"rank":4,"grade":"전설","tags":["신규"],"merged_pct":29.8,"entries":2,"skill":"디바인 윙"},"new_s3_skills":[{"name":"감응"},{"name":"이어진 운명"}],"new_s3_skills_desc":"감응은 강타 적중 시 서먼 링커로 연결된 아군의 5번 스킬 재사용 대기 시간을 줄이고, 이어진 운명은 결속을 모아 구원의 빛 사용 시 자신과 연결된 아군의 피해량을 올립니다.","patch_note":{"12_17":"구원의 빛 대미지가 100% 올랐지만 캐스팅 속도 증가를 받지 않게 됐고, 추가 공격이 룬의 궁극기 피해 증가를 받도록 수정됐습니다. 링커 강화는 치유한 아군에게 소생을 부여합니다.","12_23":null},"skill_remodel":{"code":"235","text":"개조 235(대안 135)","confidence":"보통","status":"검증"},"engraving":{"text":"공지 강>보>방 vs 보>방>강 논쟁.","confidence":"보통","status":"검증","s2_tags":["보조","강타","보조쿨","방해"],"cheatsheet_1005":[{"name":"집행 · 성전 · 심판","engrave":"세공 강타 › 보조 › 방해","mod":"개조 235","note":"집행 — 뼈 인장이 있으면 상시, 브레이크 폭딜 고점 · 집행/홀스 바꿔 쓸 때 235가 무난"},{"name":"날개 · 성전 · 심판","engrave":"세공 강타 › 보조 › 방해","mod":"개조 235 / 135","note":"홀스 — 꾸준한 지속딜·오토 최적 · 135는 뼈 인장 없이 결속 룬 홀스"}]},"stats":{"text":"추가타 5,000~6,000 유지, 추추가타는 101% 초과 필요.","confidence":"보통","status":"검증","s2":[],"cheatsheet_1005":["중요도 추가타 > 치명타 > 강타 강화 > 브레이크 > 스킬 위력","추가타 5,000 이상 유지 — 집행 3-5(저지먼트)-3 딜 압축에 5,000~6,000, 홀스도 추가타가 터져야 쿨을 돌려받음 (시즌 1은 룬으로, 시즌 2는 스탯으로)","전설 아바타·펫 있을 때: 치명타 9,000 · 추가타 6,000 · 강타 강화 3,500 · 브레이크 5,000 · 스킬 위력 3,000 (9 : 6 : 3~4 : 5)","없을 때: 브레이크 4,000, 모자라면 추가타·치명타 각 500 낮춤 (8 : 5~6 : 3 : 4)","강타 강화를 5,000까지 안 채우는 이유 — 시즌 스킬 황혼의 불꽃 공격 주기가 5천 1.5초, 3천 2.1초로 차이가 작아 브레이크에 투자"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["치명타+추가타 (연갈색 시추)","치명타+강타 (프릴 노르웨이 숲 고양이)","치명타+브레이크+스킬추가타 (살구색 아기 돼지, 어비스 기록갱신용)"]},"cycle":{"one_liner":"집행 압축: 3-5(저지먼트)-3.","confidence":"미확인","status":"참고(미확인)","s2":["세팅별(시즌2 최신에 가까움, 일부 시즌1 자료 혼재 - 재검증 권장): 빛줄기 413555 225 41355 25(쿨대로) / 홀스&날개 2413544(쿨대로) / 성심날 15 43525(쿨대로 1스, 강타 쿨감시 5스, 3스 쿨시 43) / 결수성 15415325 → 가호 → 415355","5스(딜버프) 꾸준히 사용, 홀리 스피어는 타오르는 빛 패시브로 쿨초 - 강타 판정을 많이 띄우면 즉발 쿨초"],"cheatsheet_combos_1005":[{"when":"10월 집행","combo":"5 → 4 → 1 → 3 이후 자율 · 3 스 쿨 초기화되면 3 스 계속","note":"5(프로텍션 → 2·3 쿨 초기화) · 4(성전 → 스킬 피해 20%) · 1(받는 피해 10%) · 오토도 무방","by":"라사/김류향"},{"when":"10월 홀스","combo":"5 → 4 → 1 → 2 → 3 → 5555…","note":"날개 룬이면 2스가 설치형 — 쿨마다","by":"라사/김류향"}]},"artifact":{"text":"일반 지혜 강인함 분쇄 순수 기교, 보스방 영웅 질풍. 신속은 편의.","confidence":"보통","status":"검증"},"alternative":"레이드 홀스: 광채 무탐 긍지 봉술 무경 오팔.","source_url":["https://erinn.kr/runes?job=사제","https://mabinogimobile.nipponhashi.com/ko/meta/priest/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"집행(고점)·날개(오토) 두 세팅 · 뼈 인장·긍지·칼바람","skills_1_6":["서먼 링커","디바인 윙","켈틱 크로스","생츄어리","홀리 스피어","구원의 빛"],"mods":"235|235135","sg":"강타 보조 방해 강타 보조 방해","glance_1005":{"장신구":[["심판","97.7%"],["집행","94.5%"],["성전","87.7%"]],"방어구":[["뼈 인장","88.8%"],["긍지","81.4%"],["칼바람","77.6%"],["무너진 경계","74.5%"],["무한한 탐욕","36.4%"]],"무기":[["바위 칼날","62.9%"]],"엠블럼":[["위대함","66.7%"],["영원한 밤","26.6%"]]},"glance_extra_1005":{"무기":["신화 죽음 13.9%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"심판","pct":"97.7%"},{"name":"집행","pct":"94.5%"},{"name":"성전","pct":"87.7%"},{"name":"날개","pct":"10.6%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"62.9%"},{"name":"광채","pct":"15.7%"},{"name":"죽음","pct":"13.9%"}],"엠블럼":[{"group":"엠블럼"},{"name":"위대함","pct":"66.7%"},{"name":"영원한 밤","pct":"26.6%"}],"방어구":[{"group":"방어구"},{"name":"무너진 경계","pct":"74.5%"},{"name":"금 간 봉인","pct":"27.2%"},{"name":"뼈 인장","pct":"88.8%"},{"name":"긍지","pct":"81.4%"},{"name":"칼바람","pct":"77.6%"},{"name":"무한한 탐욕","pct":"36.4%"},{"name":"오팔 성배","pct":"27.8%"},{"name":"용 사냥꾼","pct":"12.7%"}]},"sets":[{"name":"집행 · 성전 · 심판","mod":"개조 235","sg":"강타 보조 방해","engrave":"세공 강타 › 보조 › 방해","note":"집행 — 뼈 인장이 있으면 상시, 브레이크 폭딜 고점 · 집행/홀스 바꿔 쓸 때 235가 무난","by":"라사/김류향"},{"name":"날개 · 성전 · 심판","mod":"개조 235 / 135","sg":"강타 보조 방해","engrave":"세공 강타 › 보조 › 방해","note":"홀스 — 꾸준한 지속딜·오토 최적 · 135는 뼈 인장 없이 결속 룬 홀스","by":"라사/김류향"}],"content_sets":[{"ct":"집행","we":"무기 광채 / 바위 칼날","armor":["뼈 인장","칼바람","무너진 경계","긍지","무한한 탐욕"],"note":"정정 5번째는 무한한 탐욕 또는 오팔 성배 — 제보자 결론은 무한한 탐욕 > 오팔 성배(처음 제보는 오팔 성배 고정) · 무한한 탐욕: 3스 불을 보며 손컨하면 고점이 높음 / 오팔 성배: 3스 불을 신경 쓰지 않아도 딜 차이가 작음(편의) — 다만 치명타가 터져야 성능이 나오는데, 사제 고점은 광채 + 금 간 봉인 없는 세팅이라 치명타를 챙기기 어려움 · 무기 바위 칼날 = 오토·오래 싸우는 전투·무난 / 광채+ = 손컨, 상급 치명타 비약을 쓸 때 고점","by":"라사/김류향"}],"combos":[{"old":false,"when":"10월 집행","combo":"5 → 4 → 1 → 3 이후 자율 · 3 스 쿨 초기화되면 3 스 계속","note":"5(프로텍션 → 2·3 쿨 초기화) · 4(성전 → 스킬 피해 20%) · 1(받는 피해 10%) · 오토도 무방","by":"라사/김류향"},{"old":false,"when":"10월 홀스","combo":"5 → 4 → 1 → 2 → 3 → 5555…","note":"날개 룬이면 2스가 설치형 — 쿨마다","by":"라사/김류향"},{"old":true,"when":"09.07 집행 기준","combo":"5 (집행 발동) → 1 → 4 (밤축 발동) → 3 → 2 2 3 → 2 2 3 → 2 2 3","note":"중간에 5(저지먼트) 뜨면 5 사용 후 353 유도","by":""},{"old":true,"when":"09.07 간이","combo":"1 4 5 3 → 이후 오토","note":"","by":""}],"stat_goal":[{"text":"중요도 추가타 > 치명타 > 강타 강화 > 브레이크 > 스킬 위력","by":["라사/김류향"]},{"text":"추가타 5,000 이상 유지 — 집행 3-5(저지먼트)-3 딜 압축에 5,000~6,000, 홀스도 추가타가 터져야 쿨을 돌려받음 (시즌 1은 룬으로, 시즌 2는 스탯으로)","by":[]},{"text":"전설 아바타·펫 있을 때: 치명타 9,000 · 추가타 6,000 · 강타 강화 3,500 · 브레이크 5,000 · 스킬 위력 3,000 (9 : 6 : 3~4 : 5)","by":[]},{"text":"없을 때: 브레이크 4,000, 모자라면 추가타·치명타 각 500 낮춤 (8 : 5~6 : 3 : 4)","by":[]},{"text":"강타 강화를 5,000까지 안 채우는 이유 — 시즌 스킬 황혼의 불꽃 공격 주기가 5천 1.5초, 3천 2.1초로 차이가 작아 브레이크에 투자","by":[]}],"tips":[],"vs_reports":[],"diff_note":null,"need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"심판","v":96.8,"d":0.1,"new":false},{"r":"집행","v":92.3,"d":-0.6,"new":false},{"r":"성전","v":59.9,"d":-8.6,"new":false}],"방어구":[{"r":"뼈 인장","v":72.9,"d":-6.9,"new":false},{"r":"긍지","v":64.7,"d":-5.9,"new":false},{"r":"무너진 경계","v":54.5,"d":-7.6,"new":false},{"r":"칼바람","v":44.3,"d":-14.0,"new":false},{"r":"용 사냥꾼","v":25.6,"d":-1.9,"new":false}],"무기":[{"r":"죽음","v":53.5,"d":-0.1,"new":false},{"r":"바위 칼날","v":9.5,"d":-8.5,"new":false}],"엠블럼":[{"r":"위대함","v":65.1,"d":-2.9,"new":false},{"r":"영원한 밤","v":11.9,"d":-3.7,"new":false}]},"line":"심판 · 집행 · 성전 — 굳힘 (3·4위 차이 30.1%p)"},"card_digest":{"combo":"집행 5→4→1→3 이후 자율 · 홀스 5→4→1→2→3→5 반복","content":"집행·성전·심판 개조 235(집행) / 날개·성전·심판(홀스)","pet":"확인 중 (시즌2: 시츄·고양이·돼지)","patch":{"12_17":"구원의 빛 +100%(캐스팅 속도 증가 미적용) · 추가 공격에 궁극기 피해 적용 · 링커 강화가 소생 부여"}}},"수도사":{"job":"수도사","slug":"monk","role":"서포터","confidence":"보통","tags":["천옷","빠른스킬"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":41.8,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":16.3,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"망령 군마","grade":"전설","pct":9.5,"tags":["고대"],"round_available":false},{"rank":4,"name":"바위 칼날","grade":"전설","pct":7.6,"tags":[],"round_available":true},{"rank":5,"name":"유령 용","grade":"전설","pct":4.7,"tags":["고대"],"round_available":false},{"rank":6,"name":"부식","grade":"전설","pct":2.8,"tags":["고대"],"round_available":false},{"rank":7,"name":"환영 까마귀","grade":"전설","pct":2.5,"tags":["고대"],"round_available":false},{"rank":8,"name":"광채+","grade":"전설","pct":2.0,"tags":["원형"],"round_available":true},{"rank":9,"name":"그림자 거미","grade":"전설","pct":2.0,"tags":["고대"],"round_available":false},{"rank":10,"name":"핏빛 사냥개","grade":"전설","pct":2.0,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":58.1,"tags":[],"entries":2},{"name":"망령 군마","grade":"전설","pct":9.5,"tags":["고대"],"entries":1},{"name":"바위 칼날","grade":"전설","pct":7.6,"tags":[],"entries":1},{"name":"유령 용","grade":"전설","pct":4.7,"tags":["고대"],"entries":1},{"name":"부식","grade":"전설","pct":2.8,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":2.5,"tags":["고대"],"entries":1},{"name":"광채+","grade":"전설","pct":2.0,"tags":["원형"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":2.0,"tags":["고대"],"entries":1},{"name":"핏빛 사냥개","grade":"전설","pct":2.0,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"작열하는 각인","grade":"전설","pct":75.5,"tags":[],"round_available":false},{"rank":2,"name":"긍지","grade":"전설","pct":66.6,"tags":[],"round_available":true},{"rank":3,"name":"열의+","grade":"전설","pct":66.4,"tags":["원형"],"round_available":true},{"rank":4,"name":"금 간 봉인","grade":"전설","pct":44.0,"tags":[],"round_available":true},{"rank":5,"name":"용 사냥꾼","grade":"신화","pct":25.5,"tags":[],"round_available":true},{"rank":6,"name":"잠든 땅","grade":"전설","pct":16.2,"tags":[],"round_available":true},{"rank":7,"name":"이면","grade":"전설","pct":9.7,"tags":["고대"],"round_available":false},{"rank":8,"name":"마지막 겨울","grade":"전설","pct":8.5,"tags":["고대"],"round_available":false},{"rank":9,"name":"무너진 경계","grade":"전설","pct":8.5,"tags":[],"round_available":true},{"rank":10,"name":"신성","grade":"전설","pct":8.4,"tags":["고대"],"round_available":false}],"merged":[{"name":"작열하는 각인","grade":"전설","pct":75.5,"tags":[],"entries":1},{"name":"긍지","grade":"전설","pct":66.6,"tags":[],"entries":1},{"name":"열의+","grade":"전설","pct":66.4,"tags":["원형"],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":44.0,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":25.5,"tags":[],"entries":1},{"name":"잠든 땅","grade":"전설","pct":16.2,"tags":[],"entries":1},{"name":"이면","grade":"전설","pct":9.7,"tags":["고대"],"entries":1},{"name":"마지막 겨울","grade":"전설","pct":8.5,"tags":["고대"],"entries":1},{"name":"무너진 경계","grade":"전설","pct":8.5,"tags":[],"entries":1},{"name":"신성","grade":"전설","pct":8.4,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"등불+","grade":"전설","pct":90.1,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"인과+","grade":"전설","pct":68.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"염원","grade":"전설","pct":64.9,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"인과+","grade":"전설","pct":30.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":5,"name":"뇌정+","grade":"전설","pct":26.5,"tags":["원형"],"round_available":true},{"rank":6,"name":"염원","grade":"전설","pct":6.3,"tags":["신규"],"round_available":false,"dup":true},{"rank":7,"name":"등불+","grade":"전설","pct":5.1,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"정화+","grade":"전설","pct":2.8,"tags":["원형"],"round_available":true},{"rank":9,"name":"응보+","grade":"전설","pct":0.9,"tags":["원형"],"round_available":true},{"rank":10,"name":"광휘+","grade":"전설","pct":0.6,"tags":["원형"],"round_available":true}],"merged":[{"name":"인과+","grade":"전설","pct":99.1,"tags":["원형"],"entries":2},{"name":"등불+","grade":"전설","pct":95.2,"tags":["원형"],"entries":2},{"name":"염원","grade":"전설","pct":71.2,"tags":["신규"],"entries":2},{"name":"뇌정+","grade":"전설","pct":26.5,"tags":["원형"],"entries":1},{"name":"정화+","grade":"전설","pct":2.8,"tags":["원형"],"entries":1},{"name":"응보+","grade":"전설","pct":0.9,"tags":["원형"],"entries":1},{"name":"광휘+","grade":"전설","pct":0.6,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"백금 천칭","grade":"전설","pct":78.1,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"다섯 번째 계절","grade":"전설","pct":3.1,"tags":["고대"],"round_available":false},{"rank":3,"name":"백금 천칭","grade":"전설","pct":2.2,"tags":[],"round_available":true,"dup":true},{"rank":4,"name":"변덕스러운 각인","grade":"전설","pct":2.2,"tags":["고대"],"round_available":false},{"rank":5,"name":"축복받은 각인","grade":"전설","pct":2.2,"tags":["고대"],"round_available":false},{"rank":6,"name":"과격한 각인","grade":"전설","pct":2.1,"tags":["고대"],"round_available":false},{"rank":7,"name":"고결함","grade":"전설","pct":1.6,"tags":[],"round_available":true},{"rank":8,"name":"영원한 밤","grade":"전설","pct":1.5,"tags":[],"round_available":true},{"rank":9,"name":"흉포한 각인","grade":"전설","pct":1.5,"tags":["고대"],"round_available":false},{"rank":10,"name":"간교한 각인","grade":"전설","pct":1.4,"tags":["고대"],"round_available":false}],"merged":[{"name":"백금 천칭","grade":"전설","pct":80.3,"tags":[],"entries":2},{"name":"다섯 번째 계절","grade":"전설","pct":3.1,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.2,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":2.2,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":2.1,"tags":["고대"],"entries":1},{"name":"고결함","grade":"전설","pct":1.6,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":1.5,"tags":[],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":1.5,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":1.4,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"염원","pct":64.9,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":71.2,"entries":2,"skill":"벽력타"},"new_s3_skills":[{"name":"마음가짐"},{"name":"해방"}],"new_s3_skills_desc":"마음가짐은 보호막이 유지되는 동안 받는 피해를 줄이고 아군 회복 시 신성력을 돌려주며, 해방은 신성력이 일정 수치 이상일 때 신성력 소모 스킬의 피해를 올립니다(마도 저항 비례).","patch_note":{"12_17":"업화의 소모 신성력 비례 피해량 증가가 300%→350%로 올랐습니다.","12_23":null},"skill_remodel":{"code":"123","text":"개조 123,","confidence":"보통","status":"검증"},"engraving":{"text":"보조 > 연타 > 이동(카브락 매우 어려움 연이보15 연방보5).","confidence":"보통","status":"검증","s2_tags":["보조","연타","보조쿨","이동","방해"],"cheatsheet_1005":[{"name":"인과 · 뇌정 · 등불","engrave":"세공 보조 › 연타 › 이동","mod":"개조 123","note":"정리 제보 · 09.07과 같음 · 독 장판 보스는 등불 대신 정화(10.06 방송 확인)"}]},"stats":{"text":"추가타 7000~ · 치명 9000~9500 · 빠스 5000.","confidence":"보통","status":"검증","s2":["치명타 8000~","추가타 3000~4000","연강합 6000~","빠른스킬 5000"],"cheatsheet_1005":["추가타 7000~ · 치명타 9000~9500 · 빠른 스킬 5000 · 레벨업 카드 추천 선택(방어·의지·체력) 말고 기교·공격·행운"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":[]},"cycle":{"one_liner":"확인 중","confidence":null,"status":"확인 중","s2":["세팅별(2026년 7월경, 시즌2): 업응광 52 1242 134 / 해뇌정(망각) 54 시작 후 깨달음 위주로 유동 운용(깨달음 안 터지면 123 사용, 1스는 최소 1회 써서 쿨 돌리기)","시즌2 인과+뇌정+등불(삼신기) 세팅 오프닝: 51354121","핵심은 진언(빛·힘·정화·평온) 활성/화신 유지 - 신성력 회복은 등불(300 소모)로"],"cheatsheet_combos_1005":[{"when":"10월 정리","combo":"5 → 4 → 1 → 5 → 1 → 3","note":"5 화신 → 4 진언 → 1 한 번 → 새 5번 평안 → 1 다 털고 깨달음 터진 스킬 우선","by":"라사/뽀당이 (정리)"}]},"artifact":{"text":"3가속 1지혜 1연타(분쇄는 적색 2개 필요).","confidence":"미확인","status":"참고(미확인)"},"alternative":null,"source_url":["https://erinn.kr/runes?job=수도사","https://mabinogimobile.nipponhashi.com/ko/meta/monk/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"작열·긍지·열의 · 엠블럼 백금 천칭 · 독 장판 보스는 등불 대신 정화","skills_1_6":["쇄도","벽력타","수호진","치유","화신","신념의 요새"],"mods":"123","sg":"연타 보조 이동","glance_1005":{"장신구":[["인과","98.9%"],["뇌정","97.8%"],["등불","95.9%"]],"방어구":[["작열","87.5%"],["긍지","83.5%"],["열의","83.5%"],["금 간 봉인","68.0%"],["잠든 땅","51.5%"]],"무기":[["바위 칼날","52.0%"],["광채","25.5%"]],"엠블럼":[["백금 천칭","81.5%"]]},"glance_extra_1005":{"무기":["신화 죽음 12.5%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"인과","pct":"98.9%"},{"name":"뇌정","pct":"97.8%"},{"name":"등불","pct":"95.9%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"52.0%"},{"name":"광채","pct":"25.5%"},{"name":"죽음","pct":"12.5%"}],"엠블럼":[{"group":"엠블럼"},{"name":"백금 천칭","pct":"81.5%"},{"name":"영원한 밤","pct":"11.5%"}],"방어구":[{"group":"방어구"},{"name":"첫 번째 서약","pct":"24.8%"},{"name":"금 간 봉인","pct":"68.0%"},{"name":"작열","pct":"87.5%"},{"name":"긍지","pct":"83.5%"},{"name":"열의","pct":"83.5%"},{"name":"잠든 땅","pct":"51.5%"},{"name":"용 사냥꾼","pct":"11.9%"}]},"sets":[{"name":"인과 · 뇌정 · 등불","mod":"개조 123","sg":"연타 보조 이동","engrave":"세공 보조 › 연타 › 이동","note":"정리 제보 · 09.07과 같음 · 독 장판 보스는 등불 대신 정화(10.06 방송 확인)","by":"라사/뽀당이 (정리)"}],"content_sets":[],"combos":[{"old":false,"when":"10월 정리","combo":"5 → 4 → 1 → 5 → 1 → 3","note":"5 화신 → 4 진언 → 1 한 번 → 새 5번 평안 → 1 다 털고 깨달음 터진 스킬 우선","by":"라사/뽀당이 (정리)"},{"old":true,"when":"09.07 오프닝 → 오토","combo":"5 4 5 1 1 2 → 이후 오토","note":"빠른 스킬 5천 + 열의 + 패시브 공속 15%로 손보다 오토 반응이 빠르다는 제보 · 진언으로 1·2·3이 랜덤이라 고정 순서 불가","by":""},{"old":true,"when":"09.07 수동","combo":"5 4 1 1 2 3 4 반복","note":"수동 팁: 3번 뒤에 1번을 쓰면 타수 +1로 딜 상승(제보)","by":""},{"old":true,"when":"09.07 어시스트","combo":"어시스트 켜고 쿨마다 5 → 1","note":"","by":""}],"stat_goal":[{"text":"추가타 7000~ · 치명타 9000~9500 · 빠른 스킬 5000 · 레벨업 카드 추천 선택(방어·의지·체력) 말고 기교·공격·행운","by":["라사/뽀당이 (정리)"]}],"tips":[],"vs_reports":[{"text":"무기 채용률은 바위 칼날 52% · 광채 25.5% — 정리 제보는 작열 때문에 광채","by":[]},{"text":"방어구 잠든 땅 51.5%는 정리 제보에 없음","by":[]}],"diff_note":"무기 채용률은 바위 칼날 52% · 광채 25.5% — 정리 제보는 작열 때문에 광채","need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"인과","v":99.1,"d":0.8,"new":false},{"r":"등불","v":95.2,"d":2.3,"new":false},{"r":"염원","v":71.2,"d":21.1,"new":false}],"방어구":[{"r":"작열","v":76.3,"d":-5.1,"new":false},{"r":"열의","v":67,"d":-12.1,"new":false},{"r":"긍지","v":66.7,"d":-9.4,"new":false},{"r":"금 간 봉인","v":44.2,"d":-13.2,"new":false},{"r":"용 사냥꾼","v":25.9,"d":-4.0,"new":false}],"무기":[{"r":"죽음","v":58.1,"d":-1.1,"new":false},{"r":"망령 군마","v":9.5,"d":5.9,"new":false}],"엠블럼":[{"r":"백금 천칭","v":80.3,"d":-4.4,"new":false},{"r":"다섯 번째 계절","v":3.1,"d":1.7,"new":false}]},"line":"인과 · 등불 · 염원 — 굳힘 (3·4위 차이 44.1%p)"},"card_digest":{"combo":"5→4→1→5→1→3","content":"인과·뇌정·등불 개조 123","pet":"확인 중 (시즌3 자료 없음)","patch":{"12_17":"업화 신성력 비례 피해 300→350%"}}},"암흑술사":{"job":"암흑술사","slug":"darkmage","role":"딜러","confidence":"보통","tags":["천옷","연타강화"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":32.8,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"바위 칼날","grade":"전설","pct":29.8,"tags":[],"round_available":true},{"rank":3,"name":"죽음","grade":"신화","pct":9.3,"tags":[],"round_available":true,"dup":true},{"rank":4,"name":"망령 군마","grade":"전설","pct":7.0,"tags":["고대"],"round_available":false},{"rank":5,"name":"유령 용","grade":"전설","pct":4.8,"tags":["고대"],"round_available":false},{"rank":6,"name":"부식","grade":"전설","pct":1.9,"tags":["고대"],"round_available":false},{"rank":7,"name":"그림자 거미","grade":"전설","pct":1.6,"tags":["고대"],"round_available":false},{"rank":8,"name":"핏빛 사냥개","grade":"전설","pct":1.6,"tags":["고대"],"round_available":false},{"rank":9,"name":"무거운 일격","grade":"전설","pct":1.5,"tags":["고대"],"round_available":false},{"rank":10,"name":"환영 까마귀","grade":"전설","pct":1.5,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":42.1,"tags":[],"entries":2},{"name":"바위 칼날","grade":"전설","pct":29.8,"tags":[],"entries":1},{"name":"망령 군마","grade":"전설","pct":7.0,"tags":["고대"],"entries":1},{"name":"유령 용","grade":"전설","pct":4.8,"tags":["고대"],"entries":1},{"name":"부식","grade":"전설","pct":1.9,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":1.6,"tags":["고대"],"entries":1},{"name":"핏빛 사냥개","grade":"전설","pct":1.6,"tags":["고대"],"entries":1},{"name":"무거운 일격","grade":"전설","pct":1.5,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":1.5,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"무너진 경계","grade":"전설","pct":71.6,"tags":[],"round_available":true},{"rank":2,"name":"봉인술사","grade":"전설","pct":63.2,"tags":[],"round_available":true},{"rank":3,"name":"교차하는 사슬","grade":"전설","pct":42.2,"tags":[],"round_available":true},{"rank":4,"name":"용 사냥꾼","grade":"신화","pct":32.7,"tags":[],"round_available":true},{"rank":5,"name":"금 간 봉인","grade":"전설","pct":26.6,"tags":[],"round_available":true},{"rank":6,"name":"첫 번째 서약","grade":"전설","pct":23.5,"tags":[],"round_available":true},{"rank":7,"name":"오팔 성배","grade":"전설","pct":21.5,"tags":[],"round_available":false},{"rank":8,"name":"계승자","grade":"전설","pct":17.0,"tags":[],"round_available":true},{"rank":9,"name":"신성","grade":"전설","pct":9.1,"tags":["고대"],"round_available":false},{"rank":10,"name":"금지된 계약","grade":"전설","pct":8.4,"tags":["고대"],"round_available":false}],"merged":[{"name":"무너진 경계","grade":"전설","pct":71.6,"tags":[],"entries":1},{"name":"봉인술사","grade":"전설","pct":63.2,"tags":[],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":42.2,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":32.7,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":26.6,"tags":[],"entries":1},{"name":"첫 번째 서약","grade":"전설","pct":23.5,"tags":[],"entries":1},{"name":"오팔 성배","grade":"전설","pct":21.5,"tags":[],"entries":1},{"name":"계승자","grade":"전설","pct":17.0,"tags":[],"entries":1},{"name":"신성","grade":"전설","pct":9.1,"tags":["고대"],"entries":1},{"name":"금지된 계약","grade":"전설","pct":8.4,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"구속+","grade":"전설","pct":90.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"광기+","grade":"전설","pct":80.5,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"절제+","grade":"전설","pct":63.5,"tags":["원형"],"round_available":true,"dup":true},{"rank":4,"name":"텅 빈 제단","grade":"전설","pct":32.3,"tags":["신규"],"round_available":false,"dup":true},{"rank":5,"name":"광기+","grade":"전설","pct":15.7,"tags":["원형"],"round_available":true,"dup":true},{"rank":6,"name":"심연+","grade":"전설","pct":3.5,"tags":["원형"],"round_available":true},{"rank":7,"name":"구속+","grade":"전설","pct":3.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"텅 빈 제단","grade":"전설","pct":1.8,"tags":["신규"],"round_available":false,"dup":true},{"rank":9,"name":"절제+","grade":"전설","pct":1.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":10,"name":"속박+","grade":"전설","pct":1.0,"tags":["원형"],"round_available":true}],"merged":[{"name":"광기+","grade":"전설","pct":96.2,"tags":["원형"],"entries":2},{"name":"구속+","grade":"전설","pct":93.4,"tags":["원형"],"entries":2},{"name":"절제+","grade":"전설","pct":64.8,"tags":["원형"],"entries":2},{"name":"텅 빈 제단","grade":"전설","pct":34.1,"tags":["신규"],"entries":2},{"name":"심연+","grade":"전설","pct":3.5,"tags":["원형"],"entries":1},{"name":"속박+","grade":"전설","pct":1.0,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"해방","grade":"전설","pct":66.0,"tags":[],"round_available":true},{"rank":2,"name":"영원한 밤","grade":"전설","pct":13.5,"tags":[],"round_available":true},{"rank":3,"name":"다섯 번째 계절","grade":"전설","pct":3.9,"tags":["고대"],"round_available":false},{"rank":4,"name":"변덕스러운 각인","grade":"전설","pct":2.3,"tags":["고대"],"round_available":false},{"rank":5,"name":"축복받은 각인","grade":"전설","pct":2.0,"tags":["고대"],"round_available":false},{"rank":6,"name":"과격한 각인","grade":"전설","pct":1.9,"tags":["고대"],"round_available":false},{"rank":7,"name":"흉포한 각인","grade":"전설","pct":1.9,"tags":["고대"],"round_available":false},{"rank":8,"name":"결의에 찬 각인","grade":"전설","pct":1.7,"tags":["고대"],"round_available":false},{"rank":9,"name":"백금 천칭","grade":"전설","pct":1.7,"tags":[],"round_available":true},{"rank":10,"name":"빛바랜 별","grade":"전설","pct":1.5,"tags":[],"round_available":true}],"merged":[{"name":"해방","grade":"전설","pct":66.0,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":13.5,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":3.9,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.3,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":2.0,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":1.9,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":1.9,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":1.7,"tags":["고대"],"entries":1},{"name":"백금 천칭","grade":"전설","pct":1.7,"tags":[],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":1.5,"tags":[],"entries":1}]},"new_s3_accessory_rune":{"name":"텅 빈 제단","pct":32.3,"rank":4,"grade":"전설","tags":["신규"],"merged_pct":34.1,"entries":2,"skill":"어둠의 손아귀"},"new_s3_skills":[{"name":"깨진 언약"},{"name":"밤의 군세"}],"new_s3_skills_desc":"깨진 언약은 빙의가 해제될 때 의식: 파멸의 예언을 1회 쓰게 하고, 밤의 군세는 어둠 사용 시 살아 있는 그림자 무리를 추가로 소환합니다(마도 저항 비례).","patch_note":{"12_17":"파멸의 예언이 주는 최종 피해량이 15%→10%, 캐스팅 속도·스킬 사용 속도가 10%→5%로 내려갔습니다. 검은 창은 구속 룬 적용 시 착취 대상 추가 피해 50%→40%, 빙의 상태 대미지 900%→765%로 하향됐고, 심연 룬의 심연의 창은 900%→1000%로 올랐습니다.","12_23":null},"skill_remodel":{"code":"135","text":"개조 135,","confidence":"보통","status":"검증"},"engraving":{"text":"방해 > 소환 > 보조(패시브 #소환).","confidence":"보통","status":"검증","s2_tags":["소환","방해","연타","보조"],"cheatsheet_1005":[{"name":"절제 · 구속 · 광기","engrave":"세공 방해 › 소환 › 보조","mod":"개조 135","note":"정리 제보 · 3줄은 방해·소환·보조 추천(또는 방해·소환·연타)"}]},"stats":{"text":"드릴: 브6 연5 치9 추5. 컨닝: 추7000~ 치9000~ 연강5000.","confidence":"보통","status":"검증","s2":["치명타 9000","추가타 5000+","연타 5000+"],"cheatsheet_1005":["추가타 7000~ · 치명타 9000~(최대) · 연타 강화 5000"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["방해 빙결 노데그(기동성 100%)","에빠래사판다(고유 스킬 밸류 좋음 · 신속 신데그 20초 또는 신속 태그 30초)","진돼지(고유 스킬 최대 초진용, 기갱용)"]},"cycle":{"one_liner":"확인 중","confidence":null,"status":"확인 중","s2":["⚠️ 시즌2 재검증 권장(정확한 시점 불명확): 제나속 43523 또는 43352 시작 → 513 53 42 513 513 42 513 513 42 6 (3스 쿨초기화 정도에 따라 변동)","핵심은 소환수 3마리 유지 + 제물의 낙인·추가타로 3스(제나속) 쿨초를 얼마나 회전시키는지가 후반 딜을 좌우함","시즌2에서 소환 방식이 개편되어 3줄 인정 소환수가 2개로 늘어 세팅 여유가 늘었다는 평가 있음"],"cheatsheet_combos_1005":[{"when":"10월 궁 스타트","combo":"6 → 5 → 5 → 3 → 1 → 3 → 3 , 이후 5 → 3 → 3 → 1 반복 · 중간중간 2 · 4","note":"4스는 쿨이 빌 때만, 쿨 돌면 바로 캔슬","by":"칼릭스/흑동"},{"when":"10월 정리","combo":"4 3 → 1 2 3 4 도는 대로 + 5 돌면 바로(황혼의 시간) → 5 3 1 난사 · 궁: 6 5 5 3 3 1","note":"","by":"라사/뽀당이 (정리)"}]},"artifact":{"text":"궁극 아티팩트가 드릴 26층에 유용.","confidence":"미확인","status":"참고(미확인)"},"alternative":"1침: 광채 해방 아귀 무경 봉술 바뱀 교차.","source_url":["https://erinn.kr/runes?job=암흑술사","https://mabinogimobile.nipponhashi.com/ko/meta/darkmage/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"무너진 경계·봉인술사 고정 · 엠블럼 해방","skills_1_6":["생명력 흡수","어둠의 손아귀","검은 창","뒤틀린 성역","혼돈의 제례","어둠"],"mods":"135","sg":"보조 방해 소환","glance_1005":{"장신구":[["절제","98.4%"],["구속","97.8%"],["광기","95.3%"]],"방어구":[["무너진 경계","93.1%"],["봉인술사","91.7%"],["교차하는 사슬","53.4%"],["오팔 성배","47.0%"],["첫 번째 서약","39.8%"],["계승자","37.3%"]],"무기":[["바위 칼날","79.8%"]],"엠블럼":[["해방","80.3%"]]},"glance_extra_1005":{},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"절제","pct":"98.4%"},{"name":"구속","pct":"97.8%"},{"name":"광기","pct":"95.3%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"79.8%"},{"name":"광채","pct":"5.9%"}],"엠블럼":[{"group":"엠블럼"},{"name":"해방","pct":"80.3%"},{"name":"영원한 밤","pct":"13.7%"}],"방어구":[{"group":"방어구"},{"name":"교차하는 사슬","pct":"53.4%"},{"name":"첫 번째 서약","pct":"39.8%"},{"name":"무너진 경계","pct":"93.1%"},{"name":"봉인술사","pct":"91.7%"},{"name":"오팔 성배","pct":"47.0%"},{"name":"계승자","pct":"37.3%"},{"name":"바다뱀","pct":"28.7%"},{"name":"용 사냥꾼","pct":"14.6%"}]},"sets":[{"name":"절제 · 구속 · 광기","mod":"개조 135","sg":"보조 방해 소환","engrave":"세공 방해 › 소환 › 보조","note":"정리 제보 · 3줄은 방해·소환·보조 추천(또는 방해·소환·연타)","by":"라사/뽀당이 (정리)"}],"content_sets":[{"ct":"어비스·기갱·레이드 (정리)","we":"무기 바위 칼날 · 엠블럼 해방","armor":["무너진 경계","아귀","교차하는 사슬","봉인술사","바다뱀"],"note":"기갱 무기 억눌린 충동 · 밤축 귀찮으면 빛바랜 별 · 용 사냥꾼 애매 반론 다른 10월 제보(칼릭스/흑동)는 용 사냥꾼+오팔 성배가 베스트","by":"라사/뽀당이 (정리)"}],"combos":[{"old":false,"when":"10월 궁 스타트","combo":"6 → 5 → 5 → 3 → 1 → 3 → 3 , 이후 5 → 3 → 3 → 1 반복 · 중간중간 2 · 4","note":"4스는 쿨이 빌 때만, 쿨 돌면 바로 캔슬","by":"칼릭스/흑동"},{"old":false,"when":"10월 정리","combo":"4 3 → 1 2 3 4 도는 대로 + 5 돌면 바로(황혼의 시간) → 5 3 1 난사 · 궁: 6 5 5 3 3 1","note":"","by":"라사/뽀당이 (정리)"},{"old":true,"when":"09.07 기본","combo":"6 → 5 5 → 3 3 → 1 / 4 3 (빙의 돌입) → 5 → 3 → 1","note":"이후 스킬 돌리면서 광기 확인 · 제보자 수정본 반영","by":""}],"stat_goal":[{"text":"추가타 7000~ · 치명타 9000~(최대) · 연타 강화 5000","by":["라사/뽀당이 (정리)"]}],"tips":[],"vs_reports":[],"diff_note":null,"need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"광기","v":96.2,"d":1.2,"new":false},{"r":"구속","v":93.4,"d":-0.6,"new":false},{"r":"절제","v":64.8,"d":-16.5,"new":false}],"방어구":[{"r":"무너진 경계","v":72,"d":-6.5,"new":false},{"r":"봉인술사","v":63.5,"d":-13.9,"new":false},{"r":"교차하는 사슬","v":42.2,"d":-2.3,"new":false},{"r":"용 사냥꾼","v":34.1,"d":0.3,"new":false},{"r":"금 간 봉인","v":26.6,"d":1.6,"new":false}],"무기":[{"r":"죽음","v":42.1,"d":-0.5,"new":false},{"r":"바위 칼날","v":30.3,"d":-5.1,"new":false}],"엠블럼":[{"r":"해방","v":66.4,"d":-7.6,"new":false},{"r":"영원한 밤","v":13.5,"d":1.4,"new":false}]},"line":"광기 · 구속 · 절제 — 굳힘 (3·4위 차이 30.7%p)"},"card_digest":{"combo":"궁 스타트 6→5→5→3→1→3→3, 이후 5→3→3→1 반복 · 중간 2·4","content":"절제·구속·광기 개조 135","pet":"확인 중 (시즌2: 돼지·노데그·판다)","patch":{"12_17":"파멸의 예언 최종 피해 15→10%·캐스팅·스킬 속도 10→5% · 심연의 창 900→1000%"}}},"음유시인":{"job":"음유시인","slug":"bard","role":"서포터","confidence":"높음","tags":["경갑","연타강화"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":24.0,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"대군주+","grade":"전설","pct":19.4,"tags":["원형"],"round_available":true},{"rank":3,"name":"죽음","grade":"신화","pct":9.9,"tags":[],"round_available":true,"dup":true},{"rank":4,"name":"망령 군마","grade":"전설","pct":8.1,"tags":["고대"],"round_available":false},{"rank":5,"name":"유령 용","grade":"전설","pct":6.9,"tags":["고대"],"round_available":false},{"rank":6,"name":"환영 까마귀","grade":"전설","pct":4.3,"tags":["고대"],"round_available":false},{"rank":7,"name":"타오르는 영광","grade":"전설","pct":4.1,"tags":[],"round_available":true},{"rank":8,"name":"급속 성장","grade":"전설","pct":3.5,"tags":["고대"],"round_available":false},{"rank":9,"name":"돌비늘 독사","grade":"전설","pct":3.3,"tags":["고대"],"round_available":false},{"rank":10,"name":"무거운 일격","grade":"전설","pct":2.4,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":33.9,"tags":[],"entries":2},{"name":"대군주+","grade":"전설","pct":19.4,"tags":["원형"],"entries":1},{"name":"망령 군마","grade":"전설","pct":8.1,"tags":["고대"],"entries":1},{"name":"유령 용","grade":"전설","pct":6.9,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":4.3,"tags":["고대"],"entries":1},{"name":"타오르는 영광","grade":"전설","pct":4.1,"tags":[],"entries":1},{"name":"급속 성장","grade":"전설","pct":3.5,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":3.3,"tags":["고대"],"entries":1},{"name":"무거운 일격","grade":"전설","pct":2.4,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"긍지","grade":"전설","pct":59.1,"tags":[],"round_available":true},{"rank":2,"name":"무너진 경계","grade":"전설","pct":46.1,"tags":[],"round_available":true},{"rank":3,"name":"교차하는 사슬","grade":"전설","pct":31.6,"tags":[],"round_available":true},{"rank":4,"name":"금 간 봉인","grade":"전설","pct":30.3,"tags":[],"round_available":true},{"rank":5,"name":"바다뱀+","grade":"전설","pct":30.2,"tags":["원형"],"round_available":true},{"rank":6,"name":"용 사냥꾼","grade":"신화","pct":23.5,"tags":[],"round_available":true},{"rank":7,"name":"칼바람","grade":"전설","pct":17.4,"tags":[],"round_available":true},{"rank":8,"name":"계승자","grade":"전설","pct":12.2,"tags":[],"round_available":true},{"rank":9,"name":"금지된 계약","grade":"전설","pct":11.9,"tags":["고대"],"round_available":false},{"rank":10,"name":"여름","grade":"전설","pct":10.4,"tags":["고대"],"round_available":false}],"merged":[{"name":"긍지","grade":"전설","pct":59.1,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":46.1,"tags":[],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":31.6,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":30.3,"tags":[],"entries":1},{"name":"바다뱀+","grade":"전설","pct":30.2,"tags":["원형"],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":23.5,"tags":[],"entries":1},{"name":"칼바람","grade":"전설","pct":17.4,"tags":[],"entries":1},{"name":"계승자","grade":"전설","pct":12.2,"tags":[],"entries":1},{"name":"금지된 계약","grade":"전설","pct":11.9,"tags":["고대"],"entries":1},{"name":"여름","grade":"전설","pct":10.4,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"합주+","grade":"전설","pct":78.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"환희","grade":"전설","pct":67.7,"tags":["신규"],"round_available":false,"dup":true},{"rank":3,"name":"무아+","grade":"전설","pct":55.5,"tags":["원형"],"round_available":true,"dup":true},{"rank":4,"name":"즉흥+","grade":"전설","pct":28.2,"tags":["원형"],"round_available":true},{"rank":5,"name":"환희","grade":"전설","pct":18.7,"tags":["신규"],"round_available":false,"dup":true},{"rank":6,"name":"기만+","grade":"전설","pct":15.2,"tags":["원형"],"round_available":true},{"rank":7,"name":"무아+","grade":"전설","pct":12.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"변주+","grade":"전설","pct":7.1,"tags":["원형"],"round_available":true},{"rank":9,"name":"합주+","grade":"전설","pct":3.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":10,"name":"화음+","grade":"전설","pct":3.4,"tags":["원형"],"round_available":true}],"merged":[{"name":"환희","grade":"전설","pct":86.4,"tags":["신규"],"entries":2},{"name":"합주+","grade":"전설","pct":82.3,"tags":["원형"],"entries":2},{"name":"무아+","grade":"전설","pct":68.4,"tags":["원형"],"entries":2},{"name":"즉흥+","grade":"전설","pct":28.2,"tags":["원형"],"entries":1},{"name":"기만+","grade":"전설","pct":15.2,"tags":["원형"],"entries":1},{"name":"변주+","grade":"전설","pct":7.1,"tags":["원형"],"entries":1},{"name":"화음+","grade":"전설","pct":3.4,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"해방","grade":"전설","pct":35.5,"tags":[],"round_available":true},{"rank":2,"name":"영원한 밤","grade":"전설","pct":33.4,"tags":[],"round_available":true},{"rank":3,"name":"위대함","grade":"전설","pct":4.4,"tags":[],"round_available":true},{"rank":4,"name":"과격한 각인","grade":"전설","pct":3.6,"tags":["고대"],"round_available":false},{"rank":5,"name":"결의에 찬 각인","grade":"전설","pct":3.5,"tags":["고대"],"round_available":false},{"rank":6,"name":"다섯 번째 계절","grade":"전설","pct":3.1,"tags":["고대"],"round_available":false},{"rank":7,"name":"빛바랜 별","grade":"전설","pct":2.9,"tags":[],"round_available":true},{"rank":8,"name":"변덕스러운 각인","grade":"전설","pct":2.8,"tags":["고대"],"round_available":false},{"rank":9,"name":"축복받은 각인","grade":"전설","pct":2.4,"tags":["고대"],"round_available":false},{"rank":10,"name":"흉포한 각인","grade":"전설","pct":2.3,"tags":["고대"],"round_available":false}],"merged":[{"name":"해방","grade":"전설","pct":35.5,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":33.4,"tags":[],"entries":1},{"name":"위대함","grade":"전설","pct":4.4,"tags":[],"entries":1},{"name":"과격한 각인","grade":"전설","pct":3.6,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":3.5,"tags":["고대"],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":3.1,"tags":["고대"],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":2.9,"tags":[],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.8,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":2.4,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":2.3,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"환희","pct":67.7,"rank":2,"grade":"전설","tags":["신규"],"merged_pct":86.4,"entries":2,"skill":"멜로디 쇼크"},"new_s3_skills":[{"name":"헐레벌떡"},{"name":"파괴의 교향곡"}],"new_s3_skills_desc":"헐레벌떡은 브레이크당한 뒤 다음 스킬의 사용 속도를 올리고, 파괴의 교향곡은 타격 스킬의 피해량과 스킬 사용 속도를 마도 저항에 비례해 올립니다.","patch_note":{"12_17":"불협화음 대미지가 100% 오르고 채널링이 3초→1초로 줄었지만 재사용 대기 시간은 6초→10초로 늘고 두려움 대상 추가 피해(30%)가 사라졌습니다. 퍼포먼스 +33%(최종 피해 +5% 추가), 배틀 심포니 +75%, 나머지 스킬 +25%. 배틀 심포니의 아군 재사용 대기 시간 감소는 2초씩 5회에서 1초씩 5회로 줄었습니다.","12_23":null},"skill_remodel":{"code":"346","text":"개조 346(또는 345),","confidence":"높음","status":"검증"},"engraving":{"text":"보방강.","confidence":"높음","status":"검증","s2_tags":["방해","연타","보조","강타"],"cheatsheet_1005":[{"name":"무아 · 합주 · 기만","engrave":"세공 방해 › 보조 › 강타·연타","mod":"개조 346","note":"정리 제보 추천 — 대군주로 궁이 빨리 참 · 3줄은 방·보·강과 방·보·연을 1:1로"},{"name":"무아 · 합주 · 변주","engrave":"세공 방해 › 보조 › 강타·연타","mod":"개조 346","note":"대군주 있을 때만 · 사이클이 어려움"},{"name":"무아 · 급습 · 합주","engrave":"","mod":"","note":"나이트메어 드릴 — 상급유탄과 함께, 마도 저항 7200으로 24층 클리어(제보)"}]},"stats":{"text":"드릴 예: 브레이크7800 추타4400 연타5000 치명7800.","confidence":"미확인","status":"참고(미확인)","s2":["치명타 8000 이상","연타 5000~6000","강타(남는 스탯 투자)","참고(다른 세팅가이드): 연강합 8500 기준(연타 5000~6000), 치명타는 8500 이하가 적정, 추가타 2600 내외, 브레이크는 기록갱신 시 다다익선"],"cheatsheet_1005":["추가타 7000~ · 치명타 9000~(최대) · 연타 강화 5000"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["치명·연타·스킬 피해 펫 추천"]},"cycle":{"one_liner":"1분마다 궁, 브익 때 치비 궁무아.","confidence":"미확인","status":"참고(미확인)","s2":["⚠️ 시즌2 재검증 필요(자료 시점 혼재): 급습 24231(파랑) 또는 24213(빨강 도박) / 재치 2423513(파티 피통 보고 5→4 힐)","파란 악상(공버프)/초록 악상(힐) 관리, 브레이크 시 멜로디쇼크→승리의 세레모니(공+10%), 궁(공+30%+슈퍼아머)가 핵심"],"cheatsheet_combos_1005":[{"when":"10월 합무기","combo":"2 ( 5 ) 4 → 3 1 4 ( 5 )","note":"두 덩이를 순서대로 · 5는 있으면","by":"라사/뽀당이 (정리)"},{"when":"10월 합무변","combo":"2 4 5 → 3 1 4 이후 상황 따라","note":"","by":"라사/뽀당이 (정리)"},{"when":"10월 드릴","combo":"2 4 5 3 1 4 또는 3 1 4 2 4 5","note":"합주 뒤 남은 쿨 보고 돌리기","by":"익명"}]},"artifact":{"text":"확인 중","confidence":null,"status":"확인 중"},"alternative":"궁 6초 예능 세팅(S3 대비 실험).","source_url":["https://erinn.kr/runes?job=음유시인","https://mabinogimobile.nipponhashi.com/ko/meta/bard/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"무아·합주+기만 · 긍지·바다뱀 · 엠블럼은 해방/빛바랜 별(제보)","skills_1_6":["스트링 샷","멜로디 쇼크","트리플 스트로크","바즈 테일","죽은 척 하기","배틀 심포니"],"mods":"346|346|","sg":"강타 연타 보조 방해 강타 연타 보조 방해 ","glance_1005":{"장신구":[["무아","97.4%"],["합주","97.0%"],["변주","48.2%"]],"방어구":[["긍지","77.0%"],["바다뱀","66.7%"],["무너진 경계","56.5%"],["금 간 봉인","53.0%"],["교차하는 사슬","45.9%"]],"무기":[["대군주","62.7%"],["타오르는 영광","21.7%"]],"엠블럼":[["영원한 밤","43.9%"],["해방","38.9%"]]},"glance_extra_1005":{},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"무아","pct":"97.4%"},{"name":"합주","pct":"97.0%"},{"name":"변주","pct":"48.2%"},{"name":"기만","pct":"32.8%"}],"무기":[{"group":"무기"},{"name":"대군주","pct":"62.7%"},{"name":"타오르는 영광","pct":"21.7%"}],"엠블럼":[{"group":"엠블럼"},{"name":"영원한 밤","pct":"43.9%"},{"name":"해방","pct":"38.9%"}],"방어구":[{"group":"방어구"},{"name":"교차하는 사슬","pct":"45.9%"},{"name":"첫 번째 서약","pct":"22.1%"},{"name":"무너진 경계","pct":"56.5%"},{"name":"금 간 봉인","pct":"53.0%"},{"name":"잿빛 장막","pct":"25.9%"},{"name":"긍지","pct":"77.0%"},{"name":"바다뱀","pct":"66.7%"},{"name":"계승자","pct":"21.6%"},{"name":"용 사냥꾼","pct":"12.9%"}]},"sets":[{"name":"무아 · 합주 · 기만","mod":"개조 346","sg":"강타 연타 보조 방해","engrave":"세공 방해 › 보조 › 강타·연타","note":"정리 제보 추천 — 대군주로 궁이 빨리 참 · 3줄은 방·보·강과 방·보·연을 1:1로","by":"라사/뽀당이 (정리)"},{"name":"무아 · 합주 · 변주","mod":"개조 346","sg":"강타 연타 보조 방해","engrave":"세공 방해 › 보조 › 강타·연타","note":"대군주 있을 때만 · 사이클이 어려움","by":"라사/뽀당이 (정리)"},{"name":"무아 · 급습 · 합주","mod":"","sg":"","engrave":"","note":"나이트메어 드릴 — 상급유탄과 함께, 마도 저항 7200으로 24층 클리어(제보)","by":"익명"}],"content_sets":[{"ct":"어비스·기갱·레이드 (정리)","we":"무기 대군주 · 엠블럼 해방","armor":["금 간 봉인","무너진 경계","교차하는 사슬","긍지","바다뱀"],"note":"파티를 믿으면 대군주, 안 믿으면 타오르는 영광 · 어비스·밤축 귀찮으면 빛바랜 별 · 대체 계승자","by":"라사/뽀당이 (정리)"}],"combos":[{"old":false,"when":"10월 합무기","combo":"2 ( 5 ) 4 → 3 1 4 ( 5 )","note":"두 덩이를 순서대로 · 5는 있으면","by":"라사/뽀당이 (정리)"},{"old":false,"when":"10월 합무변","combo":"2 4 5 → 3 1 4 이후 상황 따라","note":"","by":"라사/뽀당이 (정리)"},{"old":false,"when":"10월 드릴","combo":"2 4 5 3 1 4 또는 3 1 4 2 4 5","note":"합주 뒤 남은 쿨 보고 돌리기","by":"익명"},{"old":true,"when":"09.07 기본","combo":"2 4 (캔슬) → 3 1 4 2 5 4 → 5 5 4 (캔슬) → 3 1 2 4","note":"","by":""}],"stat_goal":[{"text":"추가타 7000~ · 치명타 9000~(최대) · 연타 강화 5000","by":["라사/뽀당이 (정리)"]}],"tips":[],"vs_reports":[],"diff_note":null,"need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"환희","v":86.4,"d":29.6,"new":false},{"r":"합주","v":82.3,"d":-6.8,"new":false},{"r":"무아","v":68.4,"d":-13.0,"new":false}],"방어구":[{"r":"긍지","v":59.9,"d":-14.1,"new":false},{"r":"무너진 경계","v":46.3,"d":-8.0,"new":false},{"r":"교차하는 사슬","v":31.6,"d":-9.1,"new":false},{"r":"금 간 봉인","v":30.3,"d":-14.3,"new":false},{"r":"바다뱀","v":30.3,"d":-22.1,"new":false}],"무기":[{"r":"죽음","v":33.9,"d":7.8,"new":false},{"r":"대군주","v":21.1,"d":-16.3,"new":false}],"엠블럼":[{"r":"해방","v":35.9,"d":1.7,"new":false},{"r":"영원한 밤","v":33.9,"d":-8.1,"new":false}]},"line":"환희 · 합주 · 무아 — 굳힘 (3·4위 차이 39.6%p)"},"card_digest":{"combo":"합무기 2(5)4→3-1-4(5) · 합무변 2-4-5→3-1-4","content":"무아·합주·기만 개조 346 / 무아·합주·변주(대군주 있을 때)","pet":"확인 중 (시즌3 자료 없음)","patch":{"12_17":"불협화음 +100%(채널링 3→1초·쿨 6→10초·두려움 추가 피해 삭제) · 퍼포먼스 +33%, 배틀 심포니 +75%, 나머지 +25%"}}},"댄서":{"job":"댄서","slug":"dancer","role":"딜러","confidence":"보통","tags":["경갑","연타강화"],"weapon":{"top":[{"rank":1,"name":"바위 칼날","grade":"전설","pct":39.9,"tags":[],"round_available":true},{"rank":2,"name":"죽음","grade":"신화","pct":20.6,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"망령 군마","grade":"전설","pct":7.6,"tags":["고대"],"round_available":false},{"rank":4,"name":"죽음","grade":"신화","pct":6.1,"tags":[],"round_available":true,"dup":true},{"rank":5,"name":"부식","grade":"전설","pct":5.0,"tags":["고대"],"round_available":false},{"rank":6,"name":"유령 용","grade":"전설","pct":4.3,"tags":["고대"],"round_available":false},{"rank":7,"name":"환영 까마귀","grade":"전설","pct":2.3,"tags":["고대"],"round_available":false},{"rank":8,"name":"그림자 거미","grade":"전설","pct":2.2,"tags":["고대"],"round_available":false},{"rank":9,"name":"무거운 일격","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false},{"rank":10,"name":"핏빛 사냥개","grade":"전설","pct":1.4,"tags":["고대"],"round_available":false}],"merged":[{"name":"바위 칼날","grade":"전설","pct":39.9,"tags":[],"entries":1},{"name":"죽음","grade":"신화","pct":26.7,"tags":[],"entries":2},{"name":"망령 군마","grade":"전설","pct":7.6,"tags":["고대"],"entries":1},{"name":"부식","grade":"전설","pct":5.0,"tags":["고대"],"entries":1},{"name":"유령 용","grade":"전설","pct":4.3,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":2.3,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":2.2,"tags":["고대"],"entries":1},{"name":"무거운 일격","grade":"전설","pct":1.8,"tags":["고대"],"entries":1},{"name":"핏빛 사냥개","grade":"전설","pct":1.4,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"공허","grade":"전설","pct":73.5,"tags":[],"round_available":true},{"rank":2,"name":"계승자","grade":"전설","pct":49.4,"tags":[],"round_available":true},{"rank":3,"name":"무너진 경계","grade":"전설","pct":44.9,"tags":[],"round_available":true},{"rank":4,"name":"교차하는 사슬","grade":"전설","pct":38.6,"tags":[],"round_available":true},{"rank":5,"name":"용 사냥꾼","grade":"신화","pct":32.0,"tags":[],"round_available":true},{"rank":6,"name":"오팔 성배","grade":"전설","pct":31.5,"tags":[],"round_available":false},{"rank":7,"name":"금 간 봉인","grade":"전설","pct":22.6,"tags":[],"round_available":true},{"rank":8,"name":"첫 번째 서약","grade":"전설","pct":18.4,"tags":[],"round_available":true},{"rank":9,"name":"숲 길잡이","grade":"전설","pct":10.3,"tags":[],"round_available":true},{"rank":10,"name":"여름","grade":"전설","pct":8.9,"tags":["고대"],"round_available":false}],"merged":[{"name":"공허","grade":"전설","pct":73.5,"tags":[],"entries":1},{"name":"계승자","grade":"전설","pct":49.4,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":44.9,"tags":[],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":38.6,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":32.0,"tags":[],"entries":1},{"name":"오팔 성배","grade":"전설","pct":31.5,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":22.6,"tags":[],"entries":1},{"name":"첫 번째 서약","grade":"전설","pct":18.4,"tags":[],"entries":1},{"name":"숲 길잡이","grade":"전설","pct":10.3,"tags":[],"entries":1},{"name":"여름","grade":"전설","pct":8.9,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"전환+","grade":"전설","pct":91.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"발걸음+","grade":"전설","pct":83.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"환호+","grade":"전설","pct":72.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":4,"name":"환호+","grade":"전설","pct":24.7,"tags":["원형"],"round_available":true,"dup":true},{"rank":5,"name":"가벼운 몸놀림","grade":"전설","pct":15.0,"tags":["신규"],"round_available":false,"dup":true},{"rank":6,"name":"전환+","grade":"전설","pct":4.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":7,"name":"발걸음+","grade":"전설","pct":2.5,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"가벼운 몸놀림","grade":"전설","pct":1.1,"tags":["신규"],"round_available":false,"dup":true},{"rank":9,"name":"갈채+","grade":"전설","pct":0.5,"tags":["원형"],"round_available":true},{"rank":10,"name":"나비+","grade":"전설","pct":0.4,"tags":["원형"],"round_available":true}],"merged":[{"name":"환호+","grade":"전설","pct":97.6,"tags":["원형"],"entries":2},{"name":"전환+","grade":"전설","pct":96.3,"tags":["원형"],"entries":2},{"name":"발걸음+","grade":"전설","pct":85.7,"tags":["원형"],"entries":2},{"name":"가벼운 몸놀림","grade":"전설","pct":16.1,"tags":["신규"],"entries":2},{"name":"갈채+","grade":"전설","pct":0.5,"tags":["원형"],"entries":1},{"name":"나비+","grade":"전설","pct":0.4,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"해방","grade":"전설","pct":53.5,"tags":[],"round_available":true},{"rank":2,"name":"초월","grade":"전설","pct":14.4,"tags":[],"round_available":true},{"rank":3,"name":"영원한 밤","grade":"전설","pct":12.1,"tags":[],"round_available":true},{"rank":4,"name":"빛바랜 별","grade":"전설","pct":3.8,"tags":[],"round_available":true},{"rank":5,"name":"다섯 번째 계절","grade":"전설","pct":3.5,"tags":["고대"],"round_available":false},{"rank":6,"name":"변덕스러운 각인","grade":"전설","pct":2.0,"tags":["고대"],"round_available":false},{"rank":7,"name":"과격한 각인","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false},{"rank":8,"name":"결의에 찬 각인","grade":"전설","pct":1.6,"tags":["고대"],"round_available":false},{"rank":9,"name":"축복받은 각인","grade":"전설","pct":1.5,"tags":["고대"],"round_available":false},{"rank":10,"name":"흉포한 각인","grade":"전설","pct":1.5,"tags":["고대"],"round_available":false}],"merged":[{"name":"해방","grade":"전설","pct":53.5,"tags":[],"entries":1},{"name":"초월","grade":"전설","pct":14.4,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":12.1,"tags":[],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":3.8,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":3.5,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.0,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":1.8,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":1.6,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":1.5,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":1.5,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"가벼운 몸놀림","pct":15.0,"rank":5,"grade":"전설","tags":["신규"],"merged_pct":16.1,"entries":2,"skill":"윈드밀"},"new_s3_skills":[{"name":"은의 날개옷"},{"name":"별바다의 물살"}],"new_s3_skills_desc":"은의 날개옷은 작은 피해를 줄이고 큰 피해에는 보호막을 만들며, 별바다의 물살은 앵콜 사용 시 주변 적을 주기적으로 공격하는 별빛 물고기를 부릅니다(마도 저항 비례).","patch_note":{"12_17":"수치 조정은 없습니다. 템포 설명이 '최종 대미지와 스킬 사용 속도 증가'로 고쳐졌을 뿐 성능은 같습니다.","12_23":null},"skill_remodel":{"code":"35+ 1/6","text":"개조 35+ 1/6,","confidence":"보통","status":"검증"},"engraving":{"text":"이동 > 연타·강타 > 보조. 오토: 이강연 135, 4스 끔.","confidence":"보통","status":"검증","s2_tags":["연타","이동","강타","보조"],"cheatsheet_1005":[{"name":"발걸음 · 전환 · 환호","engrave":"세공 이동 › 연타·강타 › 보조","mod":"개조 35 1/6","note":"세공은 10월 제보(3줄 이동·연타·강타) · 개조는 09.07"}]},"stats":{"text":"확인 중","confidence":null,"status":"확인 중","s2":["치명타 8000 이상","치명타 확보 후 연타 → 추가타 순으로 투자(연타 우선)"],"cheatsheet_1005":[]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["치마곰/라쿤(치명타+연타)","노르웨이 숲 고양이(치명타+강타)","시츄(치명타+추가타)"]},"cycle":{"one_liner":"드릴: 예열궁 후 템포 색에 맞춰 513/533.","confidence":"미확인","status":"참고(미확인)","s2":["⚠️ 시즌2 재검증 필요(2025년 10월 시즌1 자료): 전갈발 세팅 - 133 513 5(우아우아) / 133 531 5(우아정열) / 314 513 5(정열우아) / 314 531 5(정열정열)","1템포 마지막에 5스를 쓰면 갈채 손해가 나므로, 5스는 1템포 맨 앞으로 당기거나 0템포 중간/끝에서 2타 캔슬로 배치"],"cheatsheet_combos_1005":[{"when":"10월 운영","combo":"색 맞는 스킬 2리듬 + 5 스(애드리브) 1리듬 → 2+2+1 = 1템포","note":"파랑에서 5스, 빨강에서 3스(발걸음) 먼저 · 1·2·4스는 이동·브레이크용 · 앵콜 직전 4스로 멀어지지 않게 · 환호 4번째 터뜨릴 때 쫄몹이 있으면 나비가 퍼짐","by":"익명"}]},"artifact":{"text":"드릴은 궁극 1개 필수.","confidence":"미확인","status":"참고(미확인)"},"alternative":"오토: 죽음 해방 용사 공허 승전 침식 밤축/숲길.","source_url":["https://erinn.kr/runes?job=댄서","https://mabinogimobile.nipponhashi.com/ko/meta/dancer/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"공허·계승자·오팔 성배 · 엠블럼은 오팔 성배 계열에 맞춰 해방/초월 (빛바랜 별은 의견 갈림)","skills_1_6":["내추럴 턴","윈드밀","프론트 스텝","피루엣","애드리브","피날레"],"mods":"3516","sg":"강타 연타 보조 이동","glance_1005":{"장신구":[["전환","98.6%"],["발걸음","98.5%"],["환호","97.9%"]],"방어구":[["공허","71.5%"],["계승자","65.5%"],["오팔 성배","53.8%"],["무너진 경계","51.9%"],["교차하는 사슬","46.6%"]],"무기":[["바위 칼날","77.5%"]],"엠블럼":[["해방","44.5%"],["영원한 밤","27.7%"]]},"glance_extra_1005":{},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"전환","pct":"98.6%"},{"name":"발걸음","pct":"98.5%"},{"name":"환호","pct":"97.9%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"77.5%"},{"name":"광채","pct":"7.8%"}],"엠블럼":[{"group":"엠블럼"},{"name":"해방","pct":"44.5%"},{"name":"영원한 밤","pct":"27.7%"},{"name":"초월","pct":"20.9%"}],"방어구":[{"group":"방어구"},{"name":"교차하는 사슬","pct":"46.6%"},{"name":"첫 번째 서약","pct":"38.1%"},{"name":"무너진 경계","pct":"51.9%"},{"name":"금 간 봉인","pct":"35.3%"},{"name":"공허","pct":"71.5%"},{"name":"계승자","pct":"65.5%"},{"name":"오팔 성배","pct":"53.8%"},{"name":"숲 길잡이","pct":"21.7%"},{"name":"용 사냥꾼","pct":"14.3%"}]},"sets":[{"name":"발걸음 · 전환 · 환호","mod":"개조 35 1/6","sg":"강타 연타 보조 이동","engrave":"세공 이동 › 연타·강타 › 보조","note":"세공은 10월 제보(3줄 이동·연타·강타) · 개조는 09.07","by":"익명"}],"content_sets":[{"ct":"일반","we":"무기 바위 칼날 · 엠블럼 해방 / 초월 / 빛바랜 별","armor":["공허","오팔 성배","계승자"],"note":"+ 침식 1개(치명·추가·연타 피해) + 밤축 강화 1개 · 엠블럼은 오팔 성배 구성에 맞춰 해방(어둠)·초월(빛)·빛바랜 별(용)","by":"익명"},{"ct":"브레이크 위주 짧은 판(뺑이)","we":"엠블럼 빛바랜 별","armor":[],"note":"반론 영상 댓글: 기갱에서도 빛바랜 별은 안 씀","by":"익명"}],"combos":[{"old":false,"when":"10월 운영","combo":"색 맞는 스킬 2리듬 + 5 스(애드리브) 1리듬 → 2+2+1 = 1템포","note":"파랑에서 5스, 빨강에서 3스(발걸음) 먼저 · 1·2·4스는 이동·브레이크용 · 앵콜 직전 4스로 멀어지지 않게 · 환호 4번째 터뜨릴 때 쫄몹이 있으면 나비가 퍼짐","by":"익명"},{"old":true,"when":"09.07 오토","combo":"2 · 4 스 끄고 오토","note":"","by":""}],"stat_goal":[],"tips":[],"vs_reports":[],"diff_note":null,"need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"환호","v":97.6,"d":0.9,"new":false},{"r":"전환","v":96.3,"d":1.4,"new":false},{"r":"발걸음","v":85.7,"d":-1.6,"new":false}],"방어구":[{"r":"공허","v":74.5,"d":-1.6,"new":false},{"r":"계승자","v":49.4,"d":-11.5,"new":false},{"r":"무너진 경계","v":45.2,"d":-7.0,"new":false},{"r":"교차하는 사슬","v":38.6,"d":-6.9,"new":false},{"r":"용 사냥꾼","v":33.1,"d":-0.2,"new":false}],"무기":[{"r":"바위 칼날","v":41.2,"d":-8.1,"new":false},{"r":"죽음","v":26.7,"d":0.1,"new":false}],"엠블럼":[{"r":"해방","v":53.5,"d":-2.0,"new":false},{"r":"초월","v":14.4,"d":-1.5,"new":false}]},"line":"환호 · 전환 · 발걸음 — 굳힘 (3·4위 차이 69.6%p)"},"card_digest":{"combo":"색 맞는 스킬 2리듬 + 5스 1리듬 → 2+2+1 = 1템포","content":"발걸음·전환·환호 개조 35+ 1/6 · 세공 이동·연타·강타","pet":"확인 중 (시즌2: 시츄·고양이·라쿤/치마곰)","patch":{"12_17":"수치 조정 없음 · 템포 설명만 수정(성능 동일)"}}},"악사":{"job":"악사","slug":"musician","role":"딜러","confidence":"높음","tags":["경갑","스킬위력"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":35.6,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"바위 칼날","grade":"전설","pct":26.0,"tags":[],"round_available":true},{"rank":3,"name":"죽음","grade":"신화","pct":11.2,"tags":[],"round_available":true,"dup":true},{"rank":4,"name":"유령 용","grade":"전설","pct":6.3,"tags":["고대"],"round_available":false},{"rank":5,"name":"망령 군마","grade":"전설","pct":5.9,"tags":["고대"],"round_available":false},{"rank":6,"name":"환영 까마귀","grade":"전설","pct":2.8,"tags":["고대"],"round_available":false},{"rank":7,"name":"부식","grade":"전설","pct":2.2,"tags":["고대"],"round_available":false},{"rank":8,"name":"돌비늘 독사","grade":"전설","pct":1.9,"tags":["고대"],"round_available":false},{"rank":9,"name":"무거운 일격","grade":"전설","pct":1.4,"tags":["고대"],"round_available":false},{"rank":10,"name":"비틀린 송곳니","grade":"전설","pct":1.2,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":46.8,"tags":[],"entries":2},{"name":"바위 칼날","grade":"전설","pct":26.0,"tags":[],"entries":1},{"name":"유령 용","grade":"전설","pct":6.3,"tags":["고대"],"entries":1},{"name":"망령 군마","grade":"전설","pct":5.9,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":2.8,"tags":["고대"],"entries":1},{"name":"부식","grade":"전설","pct":2.2,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":1.9,"tags":["고대"],"entries":1},{"name":"무거운 일격","grade":"전설","pct":1.4,"tags":["고대"],"entries":1},{"name":"비틀린 송곳니","grade":"전설","pct":1.2,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"무너진 경계","grade":"전설","pct":60.9,"tags":[],"round_available":true},{"rank":2,"name":"금 간 봉인","grade":"전설","pct":56.8,"tags":[],"round_available":true},{"rank":3,"name":"칼바람","grade":"전설","pct":44.5,"tags":[],"round_available":true},{"rank":4,"name":"용 사냥꾼","grade":"신화","pct":43.2,"tags":[],"round_available":true},{"rank":5,"name":"계승자","grade":"전설","pct":36.4,"tags":[],"round_available":true},{"rank":6,"name":"교차하는 사슬","grade":"전설","pct":33.6,"tags":[],"round_available":true},{"rank":7,"name":"뼈 인장","grade":"전설","pct":21.0,"tags":[],"round_available":true},{"rank":8,"name":"이면","grade":"전설","pct":10.6,"tags":["고대"],"round_available":false},{"rank":9,"name":"오팔 성배","grade":"전설","pct":8.6,"tags":[],"round_available":false},{"rank":10,"name":"첫 번째 서약","grade":"전설","pct":8.6,"tags":[],"round_available":true}],"merged":[{"name":"무너진 경계","grade":"전설","pct":60.9,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":56.8,"tags":[],"entries":1},{"name":"칼바람","grade":"전설","pct":44.5,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":43.2,"tags":[],"entries":1},{"name":"계승자","grade":"전설","pct":36.4,"tags":[],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":33.6,"tags":[],"entries":1},{"name":"뼈 인장","grade":"전설","pct":21.0,"tags":[],"entries":1},{"name":"이면","grade":"전설","pct":10.6,"tags":["고대"],"entries":1},{"name":"오팔 성배","grade":"전설","pct":8.6,"tags":[],"entries":1},{"name":"첫 번째 서약","grade":"전설","pct":8.6,"tags":[],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"순환+","grade":"전설","pct":81.5,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"조율+","grade":"전설","pct":78.6,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"절정","grade":"전설","pct":52.7,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"종장+","grade":"전설","pct":38.8,"tags":["원형"],"round_available":true,"dup":true},{"rank":5,"name":"조율+","grade":"전설","pct":16.6,"tags":["원형"],"round_available":true,"dup":true},{"rank":6,"name":"속주+","grade":"전설","pct":9.9,"tags":["원형"],"round_available":true},{"rank":7,"name":"순환+","grade":"전설","pct":7.6,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"매혹+","grade":"전설","pct":5.0,"tags":["원형"],"round_available":true},{"rank":9,"name":"절정","grade":"전설","pct":2.5,"tags":["신규"],"round_available":false,"dup":true},{"rank":10,"name":"종장+","grade":"전설","pct":2.5,"tags":["원형"],"round_available":true,"dup":true}],"merged":[{"name":"조율+","grade":"전설","pct":95.2,"tags":["원형"],"entries":2},{"name":"순환+","grade":"전설","pct":89.1,"tags":["원형"],"entries":2},{"name":"절정","grade":"전설","pct":55.2,"tags":["신규"],"entries":2},{"name":"종장+","grade":"전설","pct":41.3,"tags":["원형"],"entries":2},{"name":"속주+","grade":"전설","pct":9.9,"tags":["원형"],"entries":1},{"name":"매혹+","grade":"전설","pct":5.0,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"영원한 밤","grade":"전설","pct":45.6,"tags":[],"round_available":true},{"rank":2,"name":"태초","grade":"전설","pct":24.0,"tags":[],"round_available":true},{"rank":3,"name":"해방","grade":"전설","pct":11.6,"tags":[],"round_available":true},{"rank":4,"name":"초월","grade":"전설","pct":3.8,"tags":[],"round_available":true},{"rank":5,"name":"간교한 각인","grade":"전설","pct":2.4,"tags":["고대"],"round_available":false},{"rank":6,"name":"다섯 번째 계절","grade":"전설","pct":1.8,"tags":["고대"],"round_available":false},{"rank":7,"name":"축복받은 각인","grade":"전설","pct":1.6,"tags":["고대"],"round_available":false},{"rank":8,"name":"변덕스러운 각인","grade":"전설","pct":1.4,"tags":["고대"],"round_available":false},{"rank":9,"name":"과격한 각인","grade":"전설","pct":1.3,"tags":["고대"],"round_available":false},{"rank":10,"name":"빛바랜 별","grade":"전설","pct":1.3,"tags":[],"round_available":true}],"merged":[{"name":"영원한 밤","grade":"전설","pct":45.6,"tags":[],"entries":1},{"name":"태초","grade":"전설","pct":24.0,"tags":[],"entries":1},{"name":"해방","grade":"전설","pct":11.6,"tags":[],"entries":1},{"name":"초월","grade":"전설","pct":3.8,"tags":[],"entries":1},{"name":"간교한 각인","grade":"전설","pct":2.4,"tags":["고대"],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":1.8,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":1.6,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":1.4,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":1.3,"tags":["고대"],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":1.3,"tags":[],"entries":1}]},"new_s3_accessory_rune":{"name":"절정","pct":52.7,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":55.2,"entries":2,"skill":"기교: 클라이맥스"},"new_s3_skills":[{"name":"빛의 무대"},{"name":"거장의 손놀림"}],"new_s3_skills_desc":"빛의 무대는 카덴차 중 받는 피해를 줄이고 크레센도를 주며, 거장의 손놀림은 비브라토가 발동할 때마다 공격력을 올리고(마도 저항 비례) 카덴차의 모든 연주가 비브라토를 발동시키게 합니다.","patch_note":{"12_17":"수치 조정은 없습니다. 흉성 룬의 강화된 3악장: 종언이 뼈 인장 룬의 3번 슬롯 스킬 피해 증가를, 카덴차의 추가 공격이 룬의 궁극기 피해 증가를 받도록 수정됐습니다.","12_23":"별의 소나타 세 악장이 모두 올랐고(1악장 +9%, 2악장 +28%, 3악장 +12%와 강타 태그), 흉성 룬을 끼면 1악장 +57%에 재사용 대기 시간이 15초가 됩니다. 매혹 룬을 낀 세레나데도 +14%입니다."},"skill_remodel":{"code":"345","text":"개조 345(대안 235),","confidence":"보통","status":"검증"},"engraving":{"text":"방해·강타·연타.","confidence":"보통","status":"검증","s2_tags":["방해","강타","연타","보조"],"cheatsheet_1005":[{"name":"조율 · 순환 · 종장","engrave":"세공 방해·강타·연타","mod":"개조 345","note":"현재 1순위 · 개조 345는 10월 제보도 같음 · 세공은 방해·강타·연타와 방해·강타·보조 둘 다 3줄 동급 — 스킬 태그가 전부 방해·강타·연타·보조라 후순위 피해 태그가 없음"},{"name":"조율 · 순환 · 매혹","engrave":"세공 방해·연타·보조","mod":"개조 235","note":"콘텐츠 무관"}]},"stats":{"text":"추가타 6,000 이상, 남는 스탯 추가타 > 연타 강화.","confidence":"미확인","status":"참고(미확인)","s2":["치명타 8000 이상","스킬위력 5000 이상","연강합 5000~6000","추가타 4000~5000","참고(다른 세팅가이드): 빠른스킬위력은 음식 버프 포함 4800 기준"],"cheatsheet_1005":["치명타 8천 후반~9천 초반 · 스킬 위력 4,500~4,800 · 추가타 6,000 이상 — 남는 스탯은 추가타 > 연타 강화 · 펫 시추·치연"]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["치명·스킬 위력 펫 추천 (조순매 세팅)"]},"cycle":{"one_liner":"취합 공략 오프닝 1평435 / 3415, 4스가 밤축.","confidence":"보통","status":"검증","s2":["※ 공통 핵심: 4스 전에 무드를 넘기는 것이 중요","[조속종]\n오프닝\n331435\n반복\n14353(5평)1435","[조순매 - 월식]\n3평1425\n이후\n14351425 반복","[조순매 - 일식]\n평1평2435\n이후\n14251435 반복","※ 무드 상황에 따라 평타를 섞어 사이클 조정","⚠️ 2026-08-27 사용자 제공(\"악사 가이드!! (8.27패치 이후)\" 인포그래픽): 악세서리 조율/순환/종장 세팅 기준 - 오프닝 4315→평5→평5→15 / 그 이후 반복 평평4→평5→35→15 (개조 3 4 5, 박애 스위칭 2 3 5). 위 기존 3개 사이클(조속종/조순매-월식/조순매-일식)과는 별도 자료로 원문 그대로 추가 - 어느 쪽이 최신/우선인지는 확인 안 됨(둘 다 유효할 수 있음)"],"cheatsheet_combos_1005":[{"when":"10월 궁 뒤 압축딜","combo":"6 - 5 6 5 6 5 6 연타로 내려오기 → 4 (밤의 축복) → 3 → 5 → 1 (조율 스택 유지) → 5 → 평 → 5","note":"무드를 높게 유지한 채로 · 조율·크레센도 스택을 지키는 선에서 5스를 최대한 · 궁 뒤 4스 전에 무드가 2/3 이하면 평타나 1스로 채우고 들어감 · 시작 콤보는 아래 제보와 비슷","by":"익명"},{"when":"10월 조율·순환·매혹","combo":"오프닝 3 1 평 → 반복 4 2 5 1 4 3 5 1 / 파랑이 너무 높아졌을 때 5 5 1 4 3 5 1 4 2","note":"","by":"라사/하뉻"},{"when":"10월 반복","combo":"4 3 1 5 → 평 5 평 5 → 1 4 3 5 → 평 5 평 5 → 1 4 3 5 → 평 5 평 5","note":"평타는 모데라토로 넘어가는지 보면서","by":"던컨/에스텔라그리핀"}]},"artifact":{"text":"확인 중","confidence":null,"status":"확인 중"},"alternative":null,"source_url":["https://erinn.kr/runes?job=악사","https://mabinogimobile.nipponhashi.com/ko/meta/musician/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"조율·순환·종장 · 용 사냥꾼이 없으면 그 자리에 칼바람(제보) · 엠블럼 영원한 밤","skills_1_6":["연주: 아르페지오","연주: 세레나데","연주: 별의 소나타","기교: 크레센도","기교: 클라이맥스","카덴차"],"mods":"345","sg":"강타 연타 방해","glance_1005":{"장신구":[["조율","95.7%"],["종장","89.2%"],["순환","84.7%"]],"방어구":[["무너진 경계","70.1%"],["칼바람","69.9%"],["금 간 봉인","64.7%"],["교차하는 사슬","49.6%"],["계승자","48.0%"]],"무기":[["바위 칼날","77.7%"]],"엠블럼":[["영원한 밤","62.3%"],["해방","25.7%"]]},"glance_extra_1005":{"무기":["신화 죽음 12.7%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"조율","pct":"95.7%"},{"name":"종장","pct":"89.2%"},{"name":"순환","pct":"84.7%"},{"name":"속주","pct":"13.1%"},{"name":"매혹","pct":"10.2%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"77.7%"},{"name":"광채","pct":"5.0%"},{"name":"죽음","pct":"12.7%"}],"엠블럼":[{"group":"엠블럼"},{"name":"영원한 밤","pct":"62.3%"},{"name":"해방","pct":"25.7%"}],"방어구":[{"group":"방어구"},{"name":"교차하는 사슬","pct":"49.6%"},{"name":"첫 번째 서약","pct":"21.7%"},{"name":"무너진 경계","pct":"70.1%"},{"name":"금 간 봉인","pct":"64.7%"},{"name":"칼바람","pct":"69.9%"},{"name":"계승자","pct":"48.0%"},{"name":"오팔 성배","pct":"30.3%"},{"name":"뼈 인장","pct":"23.6%"},{"name":"용 사냥꾼","pct":"15.3%"}]},"sets":[{"name":"조율 · 순환 · 종장","mod":"개조 345","sg":"강타 연타 방해","engrave":"세공 방해·강타·연타","note":"현재 1순위 · 개조 345는 10월 제보도 같음 · 세공은 방해·강타·연타와 방해·강타·보조 둘 다 3줄 동급 — 스킬 태그가 전부 방해·강타·연타·보조라 후순위 피해 태그가 없음","by":"던컨/에스텔라그리핀 · 익명"},{"name":"조율 · 순환 · 매혹","mod":"개조 235","sg":"방해 연타 보조","engrave":"세공 방해·연타·보조","note":"콘텐츠 무관","by":"라사/하뉻"}],"content_sets":[{"ct":"콘텐츠 무관","we":"무기 바위 칼날 · 엠블럼 영원한 밤","armor":["용 사냥꾼","무너진 경계","오팔 성배","첫 번째 서약","계승자"],"note":"","by":"던컨/에스텔라그리핀"},{"ct":"용 사냥꾼이 없을 때","we":"무기 바위 칼날 · 엠블럼 영원한 밤 (기갱은 해방 )","armor":["계승자","첫 번째 서약","오팔 성배","칼바람","무너진 경계"],"note":"위 세팅에서 용 사냥꾼 자리만 칼바람으로","by":"익명"}],"combos":[{"old":false,"when":"10월 궁 뒤 압축딜","combo":"6 - 5 6 5 6 5 6 연타로 내려오기 → 4 (밤의 축복) → 3 → 5 → 1 (조율 스택 유지) → 5 → 평 → 5","note":"무드를 높게 유지한 채로 · 조율·크레센도 스택을 지키는 선에서 5스를 최대한 · 궁 뒤 4스 전에 무드가 2/3 이하면 평타나 1스로 채우고 들어감 · 시작 콤보는 아래 제보와 비슷","by":"익명"},{"old":false,"when":"10월 조율·순환·매혹","combo":"오프닝 3 1 평 → 반복 4 2 5 1 4 3 5 1 / 파랑이 너무 높아졌을 때 5 5 1 4 3 5 1 4 2","note":"","by":"라사/하뉻"},{"old":false,"when":"10월 반복","combo":"4 3 1 5 → 평 5 평 5 → 1 4 3 5 → 평 5 평 5 → 1 4 3 5 → 평 5 평 5","note":"평타는 모데라토로 넘어가는지 보면서","by":"던컨/에스텔라그리핀"},{"old":true,"when":"09.07 조율·순환·종장 기준","combo":"오프닝 4 3 1 5 → 2 5 → 4 1 5 5 → 4 3 5 → 1 4 5 2 5 / 반복 1 4 5 2 5 → 1 4 3 5","note":"크레센도 50스택·조율 8스택 유지 우선, 무드 조절 사이에 평타 또는 2스킬(1회) · 무드에 따라 조절 · 스킬 대격변 이후 5스킬 2회 사용으로 바뀌어 기존 사이클과 다름 · 구형 조율·순환·매혹 세팅은 오토 운용 제보","by":""}],"stat_goal":[{"text":"치명타 8천 후반~9천 초반 · 스킬 위력 4,500~4,800 · 추가타 6,000 이상 — 남는 스탯은 추가타 > 연타 강화 · 펫 시추·치연","by":["익명"]}],"tips":[],"vs_reports":[],"diff_note":null,"need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"조율","v":95.2,"d":3.1,"new":false},{"r":"순환","v":89.1,"d":5.7,"new":false},{"r":"절정","v":55.2,"d":26.4,"new":false}],"방어구":[{"r":"무너진 경계","v":61.2,"d":-9.5,"new":false},{"r":"금 간 봉인","v":56.9,"d":-5.4,"new":false},{"r":"용 사냥꾼","v":45.3,"d":7.1,"new":false},{"r":"칼바람","v":44.6,"d":-21.8,"new":false},{"r":"계승자","v":36.4,"d":-7.0,"new":false}],"무기":[{"r":"죽음","v":46.8,"d":4.9,"new":false},{"r":"바위 칼날","v":26.4,"d":-13.5,"new":false}],"엠블럼":[{"r":"영원한 밤","v":45.7,"d":-17.6,"new":false},{"r":"태초","v":24,"d":22,"new":false}]},"line":"조율 · 순환 · 절정 — 경합 (3·4위 차이 13.9%p)"},"card_digest":{"combo":"4-3-1-5 → 평5평5 → 1-4-3-5 반복 · 궁 뒤 6-5 반복→4→3→5→1→5","content":"조율·순환·종장 개조 345 · 용 사냥꾼 없으면 칼바람(제보)","pet":"시추·치연 (컨닝 10.05)","patch":{"12_23":"소나타 1·2·3악장 +9%/+28%/+12%(강타 태그), 흉성 1악장 +57%·쿨 15초, 매혹 세레나데 +14%","12_17":"흉성 3악장 종언·카덴차 추가타 → 뼈 인장/궁극기 피해 증가 적용"}}},"도적":{"job":"도적","slug":"rogue","role":"딜러","confidence":"높음","tags":["경갑","연타강화"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":31.9,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"바위 칼날","grade":"전설","pct":27.4,"tags":[],"round_available":true},{"rank":3,"name":"죽음","grade":"신화","pct":7.8,"tags":[],"round_available":true,"dup":true},{"rank":4,"name":"망령 군마","grade":"전설","pct":7.5,"tags":["고대"],"round_available":false},{"rank":5,"name":"핏빛 사냥개","grade":"전설","pct":5.3,"tags":["고대"],"round_available":false},{"rank":6,"name":"유령 용","grade":"전설","pct":4.1,"tags":["고대"],"round_available":false},{"rank":7,"name":"부식","grade":"전설","pct":3.1,"tags":["고대"],"round_available":false},{"rank":8,"name":"두 갈래 뿔","grade":"전설","pct":2.0,"tags":[],"round_available":true},{"rank":9,"name":"그림자 거미","grade":"전설","pct":1.7,"tags":["고대"],"round_available":false},{"rank":10,"name":"돌비늘 독사","grade":"전설","pct":1.6,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":39.7,"tags":[],"entries":2},{"name":"바위 칼날","grade":"전설","pct":27.4,"tags":[],"entries":1},{"name":"망령 군마","grade":"전설","pct":7.5,"tags":["고대"],"entries":1},{"name":"핏빛 사냥개","grade":"전설","pct":5.3,"tags":["고대"],"entries":1},{"name":"유령 용","grade":"전설","pct":4.1,"tags":["고대"],"entries":1},{"name":"부식","grade":"전설","pct":3.1,"tags":["고대"],"entries":1},{"name":"두 갈래 뿔","grade":"전설","pct":2.0,"tags":[],"entries":1},{"name":"그림자 거미","grade":"전설","pct":1.7,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":1.6,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"작열하는 각인","grade":"전설","pct":73.1,"tags":[],"round_available":false},{"rank":2,"name":"열의+","grade":"전설","pct":71.8,"tags":["원형"],"round_available":true},{"rank":3,"name":"무너진 경계","grade":"전설","pct":53.3,"tags":[],"round_available":true},{"rank":4,"name":"첫 번째 서약","grade":"전설","pct":42.4,"tags":[],"round_available":true},{"rank":5,"name":"용 사냥꾼","grade":"신화","pct":34.2,"tags":[],"round_available":true},{"rank":6,"name":"금 간 봉인","grade":"전설","pct":23.7,"tags":[],"round_available":true},{"rank":7,"name":"교차하는 사슬","grade":"전설","pct":13.6,"tags":[],"round_available":true},{"rank":8,"name":"성운","grade":"전설","pct":11.4,"tags":["고대"],"round_available":false},{"rank":9,"name":"검호","grade":"전설","pct":9.5,"tags":["고대"],"round_available":false},{"rank":10,"name":"이면","grade":"전설","pct":8.2,"tags":["고대"],"round_available":false}],"merged":[{"name":"작열하는 각인","grade":"전설","pct":73.1,"tags":[],"entries":1},{"name":"열의+","grade":"전설","pct":71.8,"tags":["원형"],"entries":1},{"name":"무너진 경계","grade":"전설","pct":53.3,"tags":[],"entries":1},{"name":"첫 번째 서약","grade":"전설","pct":42.4,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":34.2,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":23.7,"tags":[],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":13.6,"tags":[],"entries":1},{"name":"성운","grade":"전설","pct":11.4,"tags":["고대"],"entries":1},{"name":"검호","grade":"전설","pct":9.5,"tags":["고대"],"entries":1},{"name":"이면","grade":"전설","pct":8.2,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"덫+","grade":"전설","pct":88.2,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"폭발+","grade":"전설","pct":84.6,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"찰나","grade":"전설","pct":72.8,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"찰나","grade":"전설","pct":15.1,"tags":["신규"],"round_available":false,"dup":true},{"rank":5,"name":"땅거미+","grade":"전설","pct":13.1,"tags":["원형"],"round_available":true},{"rank":6,"name":"폭발+","grade":"전설","pct":6.9,"tags":["원형"],"round_available":true,"dup":true},{"rank":7,"name":"덫+","grade":"전설","pct":6.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"치밀함+","grade":"전설","pct":6.1,"tags":["원형"],"round_available":true},{"rank":9,"name":"독무+","grade":"전설","pct":1.3,"tags":["원형"],"round_available":true},{"rank":10,"name":"교활함+","grade":"전설","pct":0.8,"tags":["원형"],"round_available":true}],"merged":[{"name":"덫+","grade":"전설","pct":94.6,"tags":["원형"],"entries":2},{"name":"폭발+","grade":"전설","pct":91.5,"tags":["원형"],"entries":2},{"name":"찰나","grade":"전설","pct":87.9,"tags":["신규"],"entries":2},{"name":"땅거미+","grade":"전설","pct":13.1,"tags":["원형"],"entries":1},{"name":"치밀함+","grade":"전설","pct":6.1,"tags":["원형"],"entries":1},{"name":"독무+","grade":"전설","pct":1.3,"tags":["원형"],"entries":1},{"name":"교활함+","grade":"전설","pct":0.8,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"초월","grade":"전설","pct":65.3,"tags":[],"round_available":true},{"rank":2,"name":"영원한 밤","grade":"전설","pct":8.3,"tags":[],"round_available":true},{"rank":3,"name":"해방","grade":"전설","pct":6.1,"tags":[],"round_available":true},{"rank":4,"name":"과격한 각인","grade":"전설","pct":3.3,"tags":["고대"],"round_available":false},{"rank":5,"name":"빛바랜 별","grade":"전설","pct":2.5,"tags":[],"round_available":true},{"rank":6,"name":"다섯 번째 계절","grade":"전설","pct":2.3,"tags":["고대"],"round_available":false},{"rank":7,"name":"변덕스러운 각인","grade":"전설","pct":2.3,"tags":["고대"],"round_available":false},{"rank":8,"name":"백금 천칭","grade":"전설","pct":2.0,"tags":[],"round_available":true},{"rank":9,"name":"축복받은 각인","grade":"전설","pct":1.6,"tags":["고대"],"round_available":false},{"rank":10,"name":"흉포한 각인","grade":"전설","pct":1.3,"tags":["고대"],"round_available":false}],"merged":[{"name":"초월","grade":"전설","pct":65.3,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":8.3,"tags":[],"entries":1},{"name":"해방","grade":"전설","pct":6.1,"tags":[],"entries":1},{"name":"과격한 각인","grade":"전설","pct":3.3,"tags":["고대"],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":2.5,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":2.3,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.3,"tags":["고대"],"entries":1},{"name":"백금 천칭","grade":"전설","pct":2.0,"tags":[],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":1.6,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":1.3,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"찰나","pct":72.8,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":87.9,"entries":2,"skill":"스크류 대거"},"new_s3_skills":[{"name":"섀도우 리커버리"},{"name":"포이즌 트릭"}],"new_s3_skills_desc":"섀도우 리커버리는 은신 사용 시 체력을 주기적으로 회복하고, 포이즌 트릭은 스닉 어택 중 단검 스킬에 중독을 추가로 붙입니다(마도 저항 비례).","patch_note":{"12_17":"포이즌 어택에 최종 피해 +15%가 붙고, 지속 피해: 중독 대미지가 50% 올랐습니다.","12_23":"찰나 룬으로 스크류 대거를 슬라이스 앤 다이스로 바꾸면 그 스킬의 치명타 확률이 100% 증가합니다."},"skill_remodel":{"code":"134/234","text":"개조 134/234,","confidence":"높음","status":"검증"},"engraving":{"text":"방해 > 강타 > 이동·연타.","confidence":"높음","status":"검증","s2_tags":["방해","연타","소환/이동/강타"],"cheatsheet_1005":[{"name":"폭발 · 덫 · 땅거미","engrave":"세공 방해 › 강타 › 이동","mod":"개조 34 1/2","note":""}]},"stats":{"text":"가이드: 연타 5000+ 치명 9000+ 추가타 3000+, 강타·스위 불필요.","confidence":"보통","status":"검증","s2":["치명타 8000 이상","연타 5000 이상","추가타는 취향껏 자유 분배"],"cheatsheet_1005":[]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["치마곰/라쿤(치명타+연타)","시츄(치명타+추가타)"]},"cycle":{"one_liner":"확인 중","confidence":null,"status":"확인 중","s2":["시즌2(최신): 중독딜이 사실상 삭제되고 평타 지속딜러로 개편됨. 60렙 패시브(평타 3회시 쿨감)로 시즌 스킬이 평타 기반 랜덤 발동 - 고정 사이클보다 평타 유지+오버차지 관리가 핵심","덫(스플린터 트랩) 룬이 사실상 필수, 은신은 유틸로 활용","(시즌1, 현재는 폐기된 방식) 독무 41532평 반복 - 시즌2에서 덫 룬 채용으로 더 이상 사용되지 않음"],"cheatsheet_combos_1005":[]},"artifact":{"text":"영웅 질풍 기교 은기사 분쇄(댓글).","confidence":"미확인","status":"참고(미확인)"},"alternative":null,"source_url":["https://erinn.kr/runes?job=도적","https://mabinogimobile.nipponhashi.com/ko/meta/rogue/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"작열·열의·무너진 경계 · 엠블럼 초월","skills_1_6":["쓰로잉 봄","스크류 대거","기습","포이즌 트랩","은신","블리츠 러시"],"mods":"1234","sg":"강타 방해 이동","glance_1005":{"장신구":[["폭발","96.8%"],["덫","96.5%"],["땅거미","84.6%"]],"방어구":[["작열","79.9%"],["열의","79.5%"],["무너진 경계","51.7%"],["첫 번째 서약","50.5%"],["금 간 봉인","41.6%"]],"무기":[["바위 칼날","69.3%"]],"엠블럼":[["초월","44.7%"],["영원한 밤","28.2%"]]},"glance_extra_1005":{"무기":["신화 죽음 10.5%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"폭발","pct":"96.8%"},{"name":"덫","pct":"96.5%"},{"name":"땅거미","pct":"84.6%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"69.3%"},{"name":"두 갈래 뿔","pct":"9.1%"},{"name":"죽음","pct":"10.5%"}],"엠블럼":[{"group":"엠블럼"},{"name":"초월","pct":"44.7%"},{"name":"영원한 밤","pct":"28.2%"}],"방어구":[{"group":"방어구"},{"name":"첫 번째 서약","pct":"50.5%"},{"name":"교차하는 사슬","pct":"30.5%"},{"name":"무너진 경계","pct":"51.7%"},{"name":"금 간 봉인","pct":"41.6%"},{"name":"작열","pct":"79.9%"},{"name":"열의","pct":"79.5%"},{"name":"용 사냥꾼","pct":"16.4%"}]},"sets":[{"name":"폭발 · 덫 · 땅거미","mod":"개조 34 1/2","sg":"강타 방해 이동","engrave":"세공 방해 › 강타 › 이동","note":"","by":""}],"content_sets":[],"combos":[{"old":true,"when":"09.07 정형 콤보 없음","combo":"시즌 스킬 추가 이후 정확히 잡힌 콤보가 없다는 제보","note":"고정 사이클 제보 없음","by":""},{"old":true,"when":"09.07 수동","combo":"4 1 5 3 2","note":"기존 콤보","by":""}],"stat_goal":[],"tips":[],"vs_reports":[],"diff_note":null,"need":"10월 제보 없음 · 09.07 세팅 유지 정해진 콤보가 아직 없음 · 엠블럼 초월 44.7%를 쓰는 이유"},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"덫","v":94.6,"d":1.8,"new":false},{"r":"폭발","v":91.5,"d":-5.1,"new":false},{"r":"찰나","v":87.9,"d":26.6,"new":false}],"방어구":[{"r":"작열","v":74.7,"d":-5.7,"new":false},{"r":"열의","v":72.3,"d":-10.6,"new":false},{"r":"무너진 경계","v":53.4,"d":-3.8,"new":false},{"r":"첫 번째 서약","v":42.4,"d":-12.5,"new":false},{"r":"용 사냥꾼","v":34.8,"d":0.2,"new":false}],"무기":[{"r":"죽음","v":39.7,"d":1.1,"new":false},{"r":"바위 칼날","v":28.3,"d":-13.4,"new":false}],"엠블럼":[{"r":"초월","v":65.6,"d":-1.1,"new":false},{"r":"영원한 밤","v":8.4,"d":-4.3,"new":false}]},"line":"덫 · 폭발 · 찰나 — 굳힘 (3·4위 차이 74.5%p)"},"card_digest":{"combo":"확인 중","content":"폭발·덫·땅거미 개조 134/234","pet":"확인 중 (시즌2: 시츄·라쿤/치마곰)","patch":{"12_23":"찰나: 슬라이스 앤 다이스 치명타 확률 +100%","12_17":"포이즌 어택 최종 피해 +15%·중독 피해 +50%"}}},"격투가":{"job":"격투가","slug":"fighter","role":"딜러","confidence":"높음","tags":["경갑","강타강화"],"weapon":{"top":[{"rank":1,"name":"죽음","grade":"신화","pct":43.7,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":19.5,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"유령 용","grade":"전설","pct":7.7,"tags":["고대"],"round_available":false},{"rank":4,"name":"타오르는 영광","grade":"전설","pct":6.1,"tags":[],"round_available":true},{"rank":5,"name":"환영 까마귀","grade":"전설","pct":4.0,"tags":["고대"],"round_available":false},{"rank":6,"name":"광채+","grade":"전설","pct":3.4,"tags":["원형"],"round_available":true},{"rank":7,"name":"돌비늘 독사","grade":"전설","pct":3.2,"tags":["고대"],"round_available":false},{"rank":8,"name":"망령 군마","grade":"전설","pct":2.2,"tags":["고대"],"round_available":false},{"rank":9,"name":"그림자 거미","grade":"전설","pct":1.7,"tags":["고대"],"round_available":false},{"rank":10,"name":"핏빛 사냥개","grade":"전설","pct":1.4,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":63.2,"tags":[],"entries":2},{"name":"유령 용","grade":"전설","pct":7.7,"tags":["고대"],"entries":1},{"name":"타오르는 영광","grade":"전설","pct":6.1,"tags":[],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":4.0,"tags":["고대"],"entries":1},{"name":"광채+","grade":"전설","pct":3.4,"tags":["원형"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":3.2,"tags":["고대"],"entries":1},{"name":"망령 군마","grade":"전설","pct":2.2,"tags":["고대"],"entries":1},{"name":"그림자 거미","grade":"전설","pct":1.7,"tags":["고대"],"entries":1},{"name":"핏빛 사냥개","grade":"전설","pct":1.4,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"무너진 경계","grade":"전설","pct":72.1,"tags":[],"round_available":true},{"rank":2,"name":"금 간 봉인","grade":"전설","pct":53.5,"tags":[],"round_available":true},{"rank":3,"name":"용 사냥꾼","grade":"신화","pct":37.4,"tags":[],"round_available":true},{"rank":4,"name":"첫 번째 서약","grade":"전설","pct":34.7,"tags":[],"round_available":true},{"rank":5,"name":"계승자","grade":"전설","pct":21.3,"tags":[],"round_available":true},{"rank":6,"name":"공허","grade":"전설","pct":21.2,"tags":[],"round_available":true},{"rank":7,"name":"오팔 성배","grade":"전설","pct":17.7,"tags":[],"round_available":false},{"rank":8,"name":"교차하는 사슬","grade":"전설","pct":14.5,"tags":[],"round_available":true},{"rank":9,"name":"별바라기","grade":"전설","pct":13.3,"tags":[],"round_available":true},{"rank":10,"name":"이면","grade":"전설","pct":12.0,"tags":["고대"],"round_available":false}],"merged":[{"name":"무너진 경계","grade":"전설","pct":72.1,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":53.5,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":37.4,"tags":[],"entries":1},{"name":"첫 번째 서약","grade":"전설","pct":34.7,"tags":[],"entries":1},{"name":"계승자","grade":"전설","pct":21.3,"tags":[],"entries":1},{"name":"공허","grade":"전설","pct":21.2,"tags":[],"entries":1},{"name":"오팔 성배","grade":"전설","pct":17.7,"tags":[],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":14.5,"tags":[],"entries":1},{"name":"별바라기","grade":"전설","pct":13.3,"tags":[],"entries":1},{"name":"이면","grade":"전설","pct":12.0,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"열혈+","grade":"전설","pct":85.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"투혼","grade":"전설","pct":83.0,"tags":["신규"],"round_available":false,"dup":true},{"rank":3,"name":"승천+","grade":"전설","pct":75.7,"tags":["원형"],"round_available":true,"dup":true},{"rank":4,"name":"승천+","grade":"전설","pct":23.0,"tags":["원형"],"round_available":true,"dup":true},{"rank":5,"name":"전진+","grade":"전설","pct":8.4,"tags":["원형"],"round_available":true},{"rank":6,"name":"투혼","grade":"전설","pct":8.0,"tags":["신규"],"round_available":false,"dup":true},{"rank":7,"name":"강격+","grade":"전설","pct":6.4,"tags":["원형"],"round_available":true},{"rank":8,"name":"약점+","grade":"전설","pct":3.3,"tags":["원형"],"round_available":true},{"rank":9,"name":"열혈+","grade":"전설","pct":2.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":10,"name":"순발력+","grade":"전설","pct":0.6,"tags":["원형"],"round_available":true}],"merged":[{"name":"승천+","grade":"전설","pct":98.7,"tags":["원형"],"entries":2},{"name":"투혼","grade":"전설","pct":91.0,"tags":["신규"],"entries":2},{"name":"열혈+","grade":"전설","pct":87.6,"tags":["원형"],"entries":2},{"name":"전진+","grade":"전설","pct":8.4,"tags":["원형"],"entries":1},{"name":"강격+","grade":"전설","pct":6.4,"tags":["원형"],"entries":1},{"name":"약점+","grade":"전설","pct":3.3,"tags":["원형"],"entries":1},{"name":"순발력+","grade":"전설","pct":0.6,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"영원한 밤","grade":"전설","pct":40.1,"tags":[],"round_available":true},{"rank":2,"name":"위대함","grade":"전설","pct":39.2,"tags":[],"round_available":true},{"rank":3,"name":"다섯 번째 계절","grade":"전설","pct":3.3,"tags":["고대"],"round_available":false},{"rank":4,"name":"과격한 각인","grade":"전설","pct":3.0,"tags":["고대"],"round_available":false},{"rank":5,"name":"결의에 찬 각인","grade":"전설","pct":2.5,"tags":["고대"],"round_available":false},{"rank":6,"name":"변덕스러운 각인","grade":"전설","pct":2.2,"tags":["고대"],"round_available":false},{"rank":7,"name":"흉포한 각인","grade":"전설","pct":1.9,"tags":["고대"],"round_available":false},{"rank":8,"name":"간교한 각인","grade":"전설","pct":1.7,"tags":["고대"],"round_available":false},{"rank":9,"name":"원정대","grade":"전설","pct":1.7,"tags":[],"round_available":false},{"rank":10,"name":"빛바랜 별","grade":"전설","pct":1.1,"tags":[],"round_available":true}],"merged":[{"name":"영원한 밤","grade":"전설","pct":40.1,"tags":[],"entries":1},{"name":"위대함","grade":"전설","pct":39.2,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":3.3,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":3.0,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":2.5,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.2,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":1.9,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":1.7,"tags":["고대"],"entries":1},{"name":"원정대","grade":"전설","pct":1.7,"tags":[],"entries":1},{"name":"빛바랜 별","grade":"전설","pct":1.1,"tags":[],"entries":1}]},"new_s3_accessory_rune":{"name":"투혼","pct":83.0,"rank":2,"grade":"전설","tags":["신규"],"merged_pct":91.0,"entries":2,"skill":"백 스텝"},"new_s3_skills":[{"name":"금강"},{"name":"기의 흐름"}],"new_s3_skills_desc":"금강은 백 스텝/위빙의 피해 증가가 적용될 때 짧은 보호막을 만들고, 기의 흐름은 파쇄권으로 모은 기를 히트 콤보에서 궁극기 게이지로 바꿉니다.","patch_note":{"12_17":"충격파·파쇄권·히트 콤보 15%, 차징 피스트·스크류 어퍼·스톰프 킥·섬머솔트·데들리 임팩트 14.9%, 스러스트 킥 14.8%, 버스트 펀치 14.6%, 백 스텝 14.1%로 거의 모든 스킬이 약 15% 올랐고, 파쇄권에 최종 피해 +10%가 붙었습니다.","12_23":null},"skill_remodel":{"code":"456","text":"개조 456 ≥ 245 > 145,","confidence":"높음","status":"검증"},"engraving":{"text":"강이보.","confidence":"높음","status":"검증","s2_tags":["강타","이동","강타쿨/이동쿨","방해/보조"],"cheatsheet_1005":[{"name":"승천 · 전진 · 열혈","engrave":"세공 강타·이동·보조","mod":"","note":"DPS 우선 — 허수아비 10판씩 측정에서 강격보다 평균 DPS +12.4% (개조는 제보에 없음)"},{"name":"승천 · 전진 · 강격","engrave":"세공 강타·이동·보조","mod":"개조 45 6/1","note":"수동 — 강격 50.2% · 한방딜용: 현자타임 4~5초, 시즌 스킬 히트 콤보를 굴릴 타수가 부족(10월 제보 메이븐/스로)"},{"name":"승천 · 약점 · 열혈","engrave":"세공 강타·이동·보조","mod":"개조 145","note":"오토 — 열혈 47.6 · 약점 28.5% 반론 영상 댓글: 오토용이라는 의견과, 공허와 함께 기갱 딜러 메인으로 쓴다는 의견이 갈림 · 어비스·레이드는 승천·전진·열혈을 쓴다는 댓글도"}]},"stats":{"text":"강타 5000 · 치명 8000~ · 추가타 6000~8000(120~130%) · 브레이크 3000~5000.","confidence":"보통","status":"검증","s2":["치명타 9000 이상","강타 5000 이상","추가타 3000 이상"],"cheatsheet_1005":[]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["시츄(치명타+추가타)","노르웨이 숲 고양이(치명타+강타)"]},"cycle":{"one_liner":"전승열 평딜 234555344..212, 궁딜 3(밤축) 5554 반복.","confidence":"보통","status":"검증","s2":["⚠️ 시즌2 재검증 필요(2025년 6월 시즌2 정식출시 전 개발단계 자료): 강격 2351 44 3141 / 무방비(브레이크) 시 2352 44 3142 / 궁극기 시 2351 2351 / 무방비+궁극기 시 2352 2352","강격&약점 세팅: 2351 444 311 / 무방비 시 2352 444 312","열혈 세팅: 525351 444 11 / 무방비 525352 444 12, 궁 시 5255 5535"],"cheatsheet_combos_1005":[{"when":"10월 열혈 기준","combo":"1 - 4 - 2 - 4 ( 4 4 ) → 5 - 2 - 5 - 3 - 5 ( 5 )- 2 반복","note":"궁극기 때 5번 쓰다가 쿨이 생기면 4번 반복 · 열혈은 1번이 1초쯤 늦어서 4-1-2-4로 운영","by":"메이븐/스로"}]},"artifact":{"text":"확인 중","confidence":null,"status":"확인 중"},"alternative":"전승강: 235344..212, 금봉 무경 필수.","source_url":["https://erinn.kr/runes?job=격투가","https://mabinogimobile.nipponhashi.com/ko/meta/fighter/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"금 간 봉인·무너진 경계·첫 번째 서약 · 장신구 3번째는 DPS면 열혈, 한방딜이면 강격(제보 측정)","skills_1_6":["차징 피스트","스러스트 킥","백 스텝","버스트 펀치: 1격","섬머솔트: 1격","오버드라이브"],"mods":"1456|145","sg":"강타 보조 이동 강타 보조 이동","glance_1005":{"장신구":[["승천","98.6%"],["전진","69.6%"],["강격","50.2%"],["열혈","47.6%"]],"방어구":[["금 간 봉인","67.4%"],["무너진 경계","67.2%"],["첫 번째 서약","58.8%"],["오팔 성배","38.3%"],["공허","35.8%"]],"무기":[["타오르는 영광","48.6%"],["광채","23.8%"]],"엠블럼":[["영원한 밤","56.2%"],["위대함","34.8%"]]},"glance_extra_1005":{"무기":["신화 죽음 11.0%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"승천","pct":"98.6%"},{"name":"전진","pct":"69.6%"},{"name":"강격","pct":"50.2%"},{"name":"열혈","pct":"47.6%"},{"name":"약점","pct":"28.5%"}],"무기":[{"group":"무기"},{"name":"타오르는 영광","pct":"48.6%"},{"name":"광채","pct":"23.8%"},{"name":"죽음","pct":"11.0%"}],"엠블럼":[{"group":"엠블럼"},{"name":"영원한 밤","pct":"56.2%"},{"name":"위대함","pct":"34.8%"}],"방어구":[{"group":"방어구"},{"name":"첫 번째 서약","pct":"58.8%"},{"name":"금 간 봉인","pct":"67.4%"},{"name":"무너진 경계","pct":"67.2%"},{"name":"흐릿한 형상","pct":"25.6%"},{"name":"별바라기","pct":"25.8%"},{"name":"오팔 성배","pct":"38.3%"},{"name":"공허","pct":"35.8%"},{"name":"계승자","pct":"31.4%"},{"name":"승전","pct":"28.6%"},{"name":"용 사냥꾼","pct":"15.4%"}]},"sets":[{"name":"승천 · 전진 · 열혈","mod":"","sg":"강타 보조 이동","engrave":"세공 강타·이동·보조","note":"DPS 우선 — 허수아비 10판씩 측정에서 강격보다 평균 DPS +12.4% (개조는 제보에 없음)","by":"메이븐/스로"},{"name":"승천 · 전진 · 강격","mod":"개조 45 6/1","sg":"강타 보조 이동","engrave":"세공 강타·이동·보조","note":"수동 — 강격 50.2% · 한방딜용: 현자타임 4~5초, 시즌 스킬 히트 콤보를 굴릴 타수가 부족(10월 제보 메이븐/스로)","by":""},{"name":"승천 · 약점 · 열혈","mod":"개조 145","sg":"강타 보조 이동","engrave":"세공 강타·이동·보조","note":"오토 — 열혈 47.6 · 약점 28.5% 반론 영상 댓글: 오토용이라는 의견과, 공허와 함께 기갱 딜러 메인으로 쓴다는 의견이 갈림 · 어비스·레이드는 승천·전진·열혈을 쓴다는 댓글도","by":""}],"content_sets":[],"combos":[{"old":false,"when":"10월 열혈 기준","combo":"1 - 4 - 2 - 4 ( 4 4 ) → 5 - 2 - 5 - 3 - 5 ( 5 )- 2 반복","note":"궁극기 때 5번 쓰다가 쿨이 생기면 4번 반복 · 열혈은 1번이 1초쯤 늦어서 4-1-2-4로 운영","by":"메이븐/스로"},{"old":true,"when":"09.07 전진·승천·강격 기준","combo":"4 ( 4 4 ) → 2 3 5 ( 5 ) 2 → 1 1","note":"궁 콤보: 2352 반복","by":""}],"stat_goal":[],"tips":[],"vs_reports":[{"text":"장신구 3번째 채용률 강격 50.2 vs 열혈 47.6 — 제보 측정은 열혈이 DPS +12.4%","by":[]}],"diff_note":"장신구 3번째 채용률 강격 50.2 vs 열혈 47.6 — 제보 측정은 열혈이 평균 DPS +12.4%","need":null},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"승천","v":98.7,"d":0.3,"new":false},{"r":"투혼","v":91,"d":19.1,"new":false},{"r":"열혈","v":87.6,"d":16.4,"new":false}],"방어구":[{"r":"무너진 경계","v":73.4,"d":1.3,"new":false},{"r":"금 간 봉인","v":53.5,"d":-11.3,"new":false},{"r":"용 사냥꾼","v":38.8,"d":2.2,"new":false},{"r":"첫 번째 서약","v":34.8,"d":-12.4,"new":false},{"r":"공허","v":21.3,"d":-3.5,"new":false}],"무기":[{"r":"죽음","v":63.2,"d":10.3,"new":false},{"r":"유령 용","v":7.7,"d":4.2,"new":false}],"엠블럼":[{"r":"영원한 밤","v":40.5,"d":-4.0,"new":false},{"r":"위대함","v":39.4,"d":-1.4,"new":false}]},"line":"승천 · 투혼 · 열혈 — 굳힘 (3·4위 차이 79.2%p)"},"card_digest":{"combo":"열혈 기준 1-4-2-4(4)->5-2-5-3-5(5)-2 반복","content":"승천·전진·열혈 개조 456(DPS 우선) / 승천·전진·강격(수동)","pet":"확인 중 (시즌2: 시츄·고양이)","patch":{"12_17":"주력 스킬 약 +15% · 파쇄권 최종 피해 +10%"}}},"듀얼블레이드":{"job":"듀얼블레이드","slug":"dualblade","role":"딜러","confidence":"보통","tags":["경갑","연타강화"],"weapon":{"top":[{"rank":1,"name":"바위 칼날","grade":"전설","pct":31.2,"tags":[],"round_available":true,"dup":true},{"rank":2,"name":"죽음","grade":"신화","pct":28.8,"tags":[],"round_available":true,"dup":true},{"rank":3,"name":"망령 군마","grade":"전설","pct":10.3,"tags":["고대"],"round_available":false},{"rank":4,"name":"죽음","grade":"신화","pct":9.0,"tags":[],"round_available":true,"dup":true},{"rank":5,"name":"유령 용","grade":"전설","pct":6.8,"tags":["고대"],"round_available":false},{"rank":6,"name":"바위 칼날","grade":"전설","pct":2.1,"tags":[],"round_available":true,"dup":true},{"rank":7,"name":"환영 까마귀","grade":"전설","pct":2.0,"tags":["고대"],"round_available":false},{"rank":8,"name":"무거운 일격","grade":"전설","pct":1.7,"tags":["고대"],"round_available":false},{"rank":9,"name":"부식","grade":"전설","pct":1.6,"tags":["고대"],"round_available":false},{"rank":10,"name":"돌비늘 독사","grade":"전설","pct":1.0,"tags":["고대"],"round_available":false}],"merged":[{"name":"죽음","grade":"신화","pct":37.8,"tags":[],"entries":2},{"name":"바위 칼날","grade":"전설","pct":33.3,"tags":[],"entries":2},{"name":"망령 군마","grade":"전설","pct":10.3,"tags":["고대"],"entries":1},{"name":"유령 용","grade":"전설","pct":6.8,"tags":["고대"],"entries":1},{"name":"환영 까마귀","grade":"전설","pct":2.0,"tags":["고대"],"entries":1},{"name":"무거운 일격","grade":"전설","pct":1.7,"tags":["고대"],"entries":1},{"name":"부식","grade":"전설","pct":1.6,"tags":["고대"],"entries":1},{"name":"돌비늘 독사","grade":"전설","pct":1.0,"tags":["고대"],"entries":1}]},"armor":{"top":[{"rank":1,"name":"무한한 탐욕","grade":"전설","pct":65.6,"tags":[],"round_available":true},{"rank":2,"name":"무너진 경계","grade":"전설","pct":58.6,"tags":[],"round_available":true},{"rank":3,"name":"용 사냥꾼","grade":"신화","pct":46.2,"tags":[],"round_available":true},{"rank":4,"name":"계승자","grade":"전설","pct":39.5,"tags":[],"round_available":true},{"rank":5,"name":"교차하는 사슬","grade":"전설","pct":27.7,"tags":[],"round_available":true},{"rank":6,"name":"오팔 성배","grade":"전설","pct":17.1,"tags":[],"round_available":false},{"rank":7,"name":"승전","grade":"전설","pct":15.4,"tags":[],"round_available":true},{"rank":8,"name":"금 간 봉인","grade":"전설","pct":14.0,"tags":[],"round_available":true},{"rank":9,"name":"마지막 겨울","grade":"전설","pct":10.6,"tags":["고대"],"round_available":false},{"rank":10,"name":"이면","grade":"전설","pct":10.6,"tags":["고대"],"round_available":false}],"merged":[{"name":"무한한 탐욕","grade":"전설","pct":65.6,"tags":[],"entries":1},{"name":"무너진 경계","grade":"전설","pct":58.6,"tags":[],"entries":1},{"name":"용 사냥꾼","grade":"신화","pct":46.2,"tags":[],"entries":1},{"name":"계승자","grade":"전설","pct":39.5,"tags":[],"entries":1},{"name":"교차하는 사슬","grade":"전설","pct":27.7,"tags":[],"entries":1},{"name":"오팔 성배","grade":"전설","pct":17.1,"tags":[],"entries":1},{"name":"승전","grade":"전설","pct":15.4,"tags":[],"entries":1},{"name":"금 간 봉인","grade":"전설","pct":14.0,"tags":[],"entries":1},{"name":"마지막 겨울","grade":"전설","pct":10.6,"tags":["고대"],"entries":1},{"name":"이면","grade":"전설","pct":10.6,"tags":["고대"],"entries":1}]},"accessory":{"top":[{"rank":1,"name":"천침+","grade":"전설","pct":90.4,"tags":["원형"],"round_available":true,"dup":true},{"rank":2,"name":"교차+","grade":"전설","pct":77.8,"tags":["원형"],"round_available":true,"dup":true},{"rank":3,"name":"강습","grade":"전설","pct":68.0,"tags":["신규"],"round_available":false,"dup":true},{"rank":4,"name":"교차+","grade":"전설","pct":19.3,"tags":["원형"],"round_available":true,"dup":true},{"rank":5,"name":"강습","grade":"전설","pct":16.0,"tags":["신규"],"round_available":false,"dup":true},{"rank":6,"name":"강화+","grade":"전설","pct":14.5,"tags":["원형"],"round_available":true,"dup":true},{"rank":7,"name":"천침+","grade":"전설","pct":6.0,"tags":["원형"],"round_available":true,"dup":true},{"rank":8,"name":"질주+","grade":"전설","pct":1.5,"tags":["원형"],"round_available":true},{"rank":9,"name":"강화+","grade":"전설","pct":0.7,"tags":["원형"],"round_available":true,"dup":true},{"rank":10,"name":"속행+","grade":"전설","pct":0.7,"tags":["원형"],"round_available":true}],"merged":[{"name":"교차+","grade":"전설","pct":97.1,"tags":["원형"],"entries":2},{"name":"천침+","grade":"전설","pct":96.4,"tags":["원형"],"entries":2},{"name":"강습","grade":"전설","pct":84.0,"tags":["신규"],"entries":2},{"name":"강화+","grade":"전설","pct":15.2,"tags":["원형"],"entries":2},{"name":"질주+","grade":"전설","pct":1.5,"tags":["원형"],"entries":1},{"name":"속행+","grade":"전설","pct":0.7,"tags":["원형"],"entries":1}]},"emblem":{"top":[{"rank":1,"name":"해방","grade":"전설","pct":53.5,"tags":[],"round_available":true},{"rank":2,"name":"영원한 밤","grade":"전설","pct":22.1,"tags":[],"round_available":true},{"rank":3,"name":"초월","grade":"전설","pct":7.0,"tags":[],"round_available":true},{"rank":4,"name":"다섯 번째 계절","grade":"전설","pct":5.0,"tags":["고대"],"round_available":false},{"rank":5,"name":"과격한 각인","grade":"전설","pct":2.9,"tags":["고대"],"round_available":false},{"rank":6,"name":"변덕스러운 각인","grade":"전설","pct":2.6,"tags":["고대"],"round_available":false},{"rank":7,"name":"축복받은 각인","grade":"전설","pct":1.9,"tags":["고대"],"round_available":false},{"rank":8,"name":"흉포한 각인","grade":"전설","pct":1.4,"tags":["고대"],"round_available":false},{"rank":9,"name":"간교한 각인","grade":"전설","pct":0.8,"tags":["고대"],"round_available":false},{"rank":10,"name":"결의에 찬 각인","grade":"전설","pct":0.7,"tags":["고대"],"round_available":false}],"merged":[{"name":"해방","grade":"전설","pct":53.5,"tags":[],"entries":1},{"name":"영원한 밤","grade":"전설","pct":22.1,"tags":[],"entries":1},{"name":"초월","grade":"전설","pct":7.0,"tags":[],"entries":1},{"name":"다섯 번째 계절","grade":"전설","pct":5.0,"tags":["고대"],"entries":1},{"name":"과격한 각인","grade":"전설","pct":2.9,"tags":["고대"],"entries":1},{"name":"변덕스러운 각인","grade":"전설","pct":2.6,"tags":["고대"],"entries":1},{"name":"축복받은 각인","grade":"전설","pct":1.9,"tags":["고대"],"entries":1},{"name":"흉포한 각인","grade":"전설","pct":1.4,"tags":["고대"],"entries":1},{"name":"간교한 각인","grade":"전설","pct":0.8,"tags":["고대"],"entries":1},{"name":"결의에 찬 각인","grade":"전설","pct":0.7,"tags":["고대"],"entries":1}]},"new_s3_accessory_rune":{"name":"강습","pct":68.0,"rank":3,"grade":"전설","tags":["신규"],"merged_pct":84.0,"entries":2,"skill":"더블 크레센트, 라이징 크레센트"},"new_s3_skills":[{"name":"강철 피부"},{"name":"살아있는 검기"}],"new_s3_skills_desc":"강철 피부는 이동 효과가 있는 스킬이 끝날 때 짧은 보호막을 만들고, 살아있는 검기는 하울링 게일/하울링 템페스트를 댄싱 블레이드/댄싱 템페스트로 바꾸며 최종 피해를 올립니다(마도 저항 비례).","patch_note":{"12_17":"밸런스 조정이 없습니다.","12_23":null},"skill_remodel":{"code":"145","text":"개조 145,","confidence":"보통","status":"검증"},"engraving":{"text":"연이강(연이보 대체, 측정 비교).","confidence":"보통","status":"검증","s2_tags":["연타","이동","강타","보조"],"cheatsheet_1005":[{"name":"천침 · 교차 · 강화","engrave":"세공 연타 › 이동·보조·강타","mod":"개조 145","note":"09.07 세팅 (장신구는 10월 제보에 없음)"}]},"stats":{"text":"연타5000 빠스4000 치명10000 추가타7000.","confidence":"보통","status":"검증","s2":["치명타 10000","추가타 3000~4000","연타 5000","빠른스킬 3000"],"cheatsheet_1005":[]},"pet":{"text":"확인 중 (시즌3 자료 없음)","status":"확인 중","s2":["연타형: 라쿤/치마곰 또는 노르웨이 숲 고양이(치명타+연타)","추가타형: 시츄(치명타+추가타)"]},"cycle":{"one_liner":"추가타 107%면 침식강화 4교차 반복, 드릴 112교차 시작.","confidence":"미확인","status":"참고(미확인)","s2":["운용형(고정 사이클 없음) - 질풍/버블 획득이 랜덤이라 정형화된 숫자 사이클이 없음","일반 규칙: 5스는 보통 0~1버블일 때 사용(버블 기댓값 3), 단 3버블 상태에서 5스 쿨이 돌면 5-5-5로 연속 사용","강화 스킬은 대부분 강화5가 최강(4스 버프 돌릴 때는 예외) - 4스(리버레이트)는 끊기지 않게 유지, 궁 돌 때마다 사용"],"cheatsheet_combos_1005":[{"when":"10월 보스","combo":"리버레이트(패시브 켜기) → 궁 → 버블 → 강 1 → 교차 → 버블 → 강 1 → 교차 → 버블 → 강 4 → 교차","note":"정정 첫 스타트는 4스가 아니라 리버레이트 패시브 켜기(제보자 정정 · 영상 댓글) · 궁으로 섬월 스택 → 강화 1스를 두 번(브레이크 타이밍에 따라 한 번) 쓴 뒤부터 강화는 무조건 4스 · 교차는 돌 때마다 최우선 · 제보자도 다른 제보와 교차 확인을 부탁","by":"데이안/도도한낫쵸"}]},"artifact":{"text":"치명타 추가타 분쇄 공격력 연타(댓글).","confidence":"미확인","status":"참고(미확인)"},"alternative":"1브 세팅: 광채 오팔 / 무탐 무경 잿빛 / 빛별 계승자.","source_url":["https://erinn.kr/runes?job=듀얼블레이드","https://mabinogimobile.nipponhashi.com/ko/meta/dualblade/","https://erinndata.pages.dev/cheatsheet/","https://erinndata.pages.dev/cheatsheet/"],"source_notes":["에린넷 룬 채용 순위 2026-12-30 집계(부위별 채용률 %) — 시즌3","위키DB 한국 서버 시즌3 세팅(최종 업데이트 2026-12-24, 에린넷 12-24·공식 노트 12-17/12-23 기반)","위키DB 룬 일람(2026-12-25) 고대/원형/시즌3 신규 구분","황산갈매기 컨닝페이퍼(erinndata.pages.dev/cheatsheet, 10.05 채용률·11.10 갱신, 시즌2) — 콘텐츠별 세팅·콤보·스탯·펫·운용 팁 (컨닝 10.05 라벨)","황산갈매기 주간 리포트 12/28(erinndata) — 에린넷 12/30 교차 확인"],"updated_at":"2026-12-30","cheatsheet":{"source_id":"erinndata-cheatsheet","as_of":"2026-10-05 채용률 · 2026-11-10 갱신 (시즌2 최종)","season":"시즌2","key":"무한한 탐욕·계승자·무너진 경계 · 5번째는 교차(추가타 확률)/오팔(치명타 피해) 취향","skills_1_6":["스플릿 슬래시","더블 크레센트","스핀 러시","하울링 게일","글라이딩 퓨리","파이널 히트"],"mods":"145","sg":"강타 연타 보조 이동","glance_1005":{"장신구":[["천침","97.8%"],["교차","95.3%"],["강화","94.0%"]],"방어구":[["무한한 탐욕","76.6%"],["무너진 경계","69.1%"],["계승자","53.4%"],["승전","43.7%"],["교차하는 사슬","41.7%"],["오팔 성배","39.7%"]],"무기":[["바위 칼날","81.9%"]],"엠블럼":[["해방","64.4%"],["영원한 밤","30.8%"]]},"glance_extra_1005":{"무기":["신화 죽음 11.7%"]},"rates_1005":{"장신구":[{"group":"장신구 10% 이상"},{"name":"천침","pct":"97.8%"},{"name":"교차","pct":"95.3%"},{"name":"강화","pct":"94.0%"}],"무기":[{"group":"무기"},{"name":"바위 칼날","pct":"81.9%"},{"name":"죽음","pct":"11.7%"}],"엠블럼":[{"group":"엠블럼"},{"name":"해방","pct":"64.4%"},{"name":"영원한 밤","pct":"30.8%"}],"방어구":[{"group":"방어구"},{"name":"교차하는 사슬","pct":"41.7%"},{"name":"첫 번째 서약","pct":"21.2%"},{"name":"무너진 경계","pct":"69.1%"},{"name":"금 간 봉인","pct":"21.8%"},{"name":"별바라기","pct":"31.4%"},{"name":"잠들지 않는 불","pct":"22.4%"},{"name":"무한한 탐욕","pct":"76.6%"},{"name":"계승자","pct":"53.4%"},{"name":"승전","pct":"43.7%"},{"name":"오팔 성배","pct":"39.7%"},{"name":"용 사냥꾼","pct":"14.5%"}]},"sets":[{"name":"천침 · 교차 · 강화","mod":"개조 145","sg":"강타 연타 보조 이동","engrave":"세공 연타 › 이동·보조·강타","note":"09.07 세팅 (장신구는 10월 제보에 없음)","by":""}],"content_sets":[],"combos":[{"old":false,"when":"10월 보스","combo":"리버레이트(패시브 켜기) → 궁 → 버블 → 강 1 → 교차 → 버블 → 강 1 → 교차 → 버블 → 강 4 → 교차","note":"정정 첫 스타트는 4스가 아니라 리버레이트 패시브 켜기(제보자 정정 · 영상 댓글) · 궁으로 섬월 스택 → 강화 1스를 두 번(브레이크 타이밍에 따라 한 번) 쓴 뒤부터 강화는 무조건 4스 · 교차는 돌 때마다 최우선 · 제보자도 다른 제보와 교차 확인을 부탁","by":"데이안/도도한낫쵸"},{"old":true,"when":"09.07 천침·교차·강화 기준","combo":"오프닝 강화 1 스 → 이후 강화 4 스 + 교차","note":"","by":""}],"stat_goal":[],"tips":[],"vs_reports":[],"diff_note":null,"need":"더 필요한 제보 장신구·개조·세공 (10월 제보는 방어구·콤보만)"},"cross_check_1228":{"source_id":"erinndata-report","as_of":"2026-12-28","parts":{"장신구":[{"r":"교차","v":97.1,"d":2.6,"new":false},{"r":"천침","v":96.4,"d":1.4,"new":false},{"r":"강습","v":84,"d":28.8,"new":false}],"방어구":[{"r":"무한한 탐욕","v":66.1,"d":-10.5,"new":false},{"r":"무너진 경계","v":59.2,"d":-7.7,"new":false},{"r":"용 사냥꾼","v":48.1,"d":3.4,"new":false},{"r":"계승자","v":39.6,"d":-11.4,"new":false},{"r":"교차하는 사슬","v":27.7,"d":-6.0,"new":false}],"무기":[{"r":"죽음","v":37.8,"d":1.3,"new":false},{"r":"바위 칼날","v":33.3,"d":-10.1,"new":false}],"엠블럼":[{"r":"해방","v":53.7,"d":-10.8,"new":false},{"r":"영원한 밤","v":22.1,"d":0.1,"new":false}]},"line":"교차 · 천침 · 강습 — 굳힘 (3·4위 차이 68.8%p)"},"card_digest":{"combo":"보스|리버레이트→궁→버블→강 1→교차→버블→강 1→교차→버블→강 4→교차","content":"천침·교차·강화 개조 145","pet":"확인 중 (시즌2: 시츄·고양이·라쿤/치마곰)","patch":{"12_17":"밸런스 조정 없음"}}}}}
+},{}],38:[function(require,module,exports){
+module.exports={
+  "levels": [
+    {
+      "level": 1,
+      "required": 100,
+      "cumulative": 0
+    },
+    {
+      "level": 2,
+      "required": 120,
+      "cumulative": 100
+    },
+    {
+      "level": 3,
+      "required": 130,
+      "cumulative": 220
+    },
+    {
+      "level": 4,
+      "required": 140,
+      "cumulative": 350
+    },
+    {
+      "level": 5,
+      "required": 154,
+      "cumulative": 490
+    },
+    {
+      "level": 6,
+      "required": 250,
+      "cumulative": 644
+    },
+    {
+      "level": 7,
+      "required": 280,
+      "cumulative": 894
+    },
+    {
+      "level": 8,
+      "required": 310,
+      "cumulative": 1174
+    },
+    {
+      "level": 9,
+      "required": 350,
+      "cumulative": 1484
+    },
+    {
+      "level": 10,
+      "required": 450,
+      "cumulative": 1834
+    },
+    {
+      "level": 11,
+      "required": 825,
+      "cumulative": 2284
+    },
+    {
+      "level": 12,
+      "required": 945,
+      "cumulative": 3109
+    },
+    {
+      "level": 13,
+      "required": 1065,
+      "cumulative": 4054
+    },
+    {
+      "level": 14,
+      "required": 1545,
+      "cumulative": 5119
+    },
+    {
+      "level": 15,
+      "required": 1725,
+      "cumulative": 6664
+    },
+    {
+      "level": 16,
+      "required": 3175,
+      "cumulative": 8389
+    },
+    {
+      "level": 17,
+      "required": 3450,
+      "cumulative": 11564
+    },
+    {
+      "level": 18,
+      "required": 3725,
+      "cumulative": 15014
+    },
+    {
+      "level": 19,
+      "required": 4875,
+      "cumulative": 18739
+    },
+    {
+      "level": 20,
+      "required": 7825,
+      "cumulative": 23614
+    },
+    {
+      "level": 21,
+      "required": 11340,
+      "cumulative": 31439
+    },
+    {
+      "level": 22,
+      "required": 12180,
+      "cumulative": 42779
+    },
+    {
+      "level": 23,
+      "required": 12670,
+      "cumulative": 54959
+    },
+    {
+      "level": 24,
+      "required": 14210,
+      "cumulative": 67629
+    },
+    {
+      "level": 25,
+      "required": 15925,
+      "cumulative": 81839
+    },
+    {
+      "level": 26,
+      "required": 19880,
+      "cumulative": 97764
+    },
+    {
+      "level": 27,
+      "required": 20480,
+      "cumulative": 117644
+    },
+    {
+      "level": 28,
+      "required": 21040,
+      "cumulative": 138124
+    },
+    {
+      "level": 29,
+      "required": 23280,
+      "cumulative": 159164
+    },
+    {
+      "level": 30,
+      "required": 25280,
+      "cumulative": 182444
+    },
+    {
+      "level": 31,
+      "required": 26960,
+      "cumulative": 207724
+    },
+    {
+      "level": 32,
+      "required": 27480,
+      "cumulative": 234684
+    },
+    {
+      "level": 33,
+      "required": 28040,
+      "cumulative": 262164
+    },
+    {
+      "level": 34,
+      "required": 29520,
+      "cumulative": 290204
+    },
+    {
+      "level": 35,
+      "required": 30040,
+      "cumulative": 319724
+    },
+    {
+      "level": 36,
+      "required": 30178,
+      "cumulative": 349764
+    },
+    {
+      "level": 37,
+      "required": 30342,
+      "cumulative": 379942
+    }
+  ],
+  "bonusMultiplier": 1.33
+}
+
+},{}],39:[function(require,module,exports){
 module.exports=[
   {
     "shop": "던바튼",
@@ -7038,7 +9089,8 @@ module.exports=[
     ]
   }
 ]
-},{}],24:[function(require,module,exports){
+
+},{}],40:[function(require,module,exports){
 module.exports={
   "123": [
     {
@@ -7101,7 +9153,7 @@ module.exports={
     },
     {
       "job": "기사",
-      "note": "돌맹용, 용기/돌파/지진, 강타보조생존연타소환"
+      "note": "돌파·맹공 세팅용, 용기/돌파/지진, 강타보조생존연타소환"
     }
   ],
   "136": [
@@ -7250,7 +9302,8 @@ module.exports={
     }
   ]
 }
-},{}],25:[function(require,module,exports){
+
+},{}],41:[function(require,module,exports){
 
 /**
  * index.js
@@ -7272,6 +9325,36 @@ require("./commands/scroll.js");
 require("./commands/fun.js");
 require("./commands/admin.js");
 require("./commands/botcontrol.js");
+require("./commands/bossguide.js");
+require("./commands/gathering.js");
+require("./commands/multiplier.js");
+
+// Runs in the entry module after providers and router have been loaded.
+GoombaBot.registerCommand("데이터상태", {
+  category: "관리자", adminOnly: true,
+  summary: "도감의 실시간/보관본 사용 상태 확인", usage: ["!데이터상태"],
+  execute: function (chat) {
+    var all = GoombaBot.catalogFallback.sources(), lines = ["도감 데이터 상태 / 2026-10-27-403-fallback-1"];
+    var found = false;
+    for (var path in all) {
+      if (!all.hasOwnProperty(path)) continue;
+      found = true;
+      lines.push(path + ": " + (all[path].source === "snapshot" ? "GitHub 보관본 / 수집 " + all[path].fetchedAt : "실시간 응답 / 확인 " + all[path].checkedAt));
+    }
+    if (!found) lines.push("아직 도감을 조회하지 않았습니다. !룬 태초 등을 먼저 실행하세요.");
+    lines.push("보관본은 수집 후 7일 이내만 신규 로딩합니다. 시세/공지/아이템 목록에는 적용하지 않습니다.");
+    chat.reply(lines.join("\n"));
+  }
+});
+var catalogOriginalDispatch = GoombaBot.dispatchCommand;
+GoombaBot.dispatchCommand = function (chat) {
+  GoombaBot._catalogUsed = {};
+  try { return catalogOriginalDispatch(chat); }
+  finally {
+    var catalogNotes = GoombaBot.catalogFallback.notes();
+    if (catalogNotes.length) chat.reply(catalogNotes.join("\n"));
+  }
+};
 
 // ===== INITIALIZATION ================================================
 if (typeof GoombaBotRuntime !== "undefined") {
@@ -7305,4 +9388,6 @@ if (typeof GoombaBotRuntime !== "undefined") {
 }
 
 
-},{"./commands/admin.js":1,"./commands/botcontrol.js":2,"./commands/fun.js":3,"./commands/homework.js":4,"./commands/jobguide.js":5,"./commands/maintenance.js":6,"./commands/market.js":7,"./commands/officialnews.js":8,"./commands/resistance.js":9,"./commands/scroll.js":10,"./commands/search.js":11,"./core/config.js":14}]},{},[25]);
+
+
+},{"./commands/admin.js":1,"./commands/bossguide.js":2,"./commands/botcontrol.js":3,"./commands/fun.js":4,"./commands/gathering.js":5,"./commands/homework.js":6,"./commands/jobguide.js":7,"./commands/maintenance.js":8,"./commands/market.js":9,"./commands/multiplier.js":10,"./commands/officialnews.js":11,"./commands/resistance.js":12,"./commands/scroll.js":13,"./commands/search.js":14,"./core/config.js":17}]},{},[41]);
