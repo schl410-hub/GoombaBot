@@ -19,20 +19,25 @@ require("../core/router.js");
 // Diagnostic only: never changes the transport used by normal commands.
 GoombaBot.registerCommand("HTTP진단", {
   category: "관리자", adminOnly: true,
-  summary: "403 응답 본문과 원본·중계 헤더 확인",
-  usage: ["!HTTP진단", "!HTTP진단 헤더비교", "!HTTP진단 원본"],
+  summary: "미러(1순위)·원본(2순위)·중계(3순위) 응답 본문과 헤더 확인",
+  usage: ["!HTTP진단", "!HTTP진단 헤더비교", "!HTTP진단 원본", "!HTTP진단 미러"],
   execute: function (chat) {
+    var releaseTag = "2026-12-30-s3-v2.3";
     var mode = String((chat.args || [])[0] || "");
     var origin = mode === "원본";
+    var mirrorOnly = mode === "미러";
     var runesPath = String(GoombaBotConfig.endpoints.runes);
-    // ⚠️ 2026-12-30-s3-v2.2 - apiBase=원본 직접(1순위), apiFallbackBases[0]=중계 Worker(폴백)
+    // ⚠️ 2026-12-30-s3-v2.3 - 1순위 미러(raw.githubusercontent.com) → 2순위 원본 직접 → 3순위 중계 Worker
     var originBase = String(GoombaBotConfig.apiBase);
     var relayBase = (GoombaBotConfig.apiFallbackBases && GoombaBotConfig.apiFallbackBases.length)
       ? String(GoombaBotConfig.apiFallbackBases[0]) : String(GoombaBotConfig.apiBase);
+    var mirrorBase = String(GoombaBotConfig.apiMirrorBase || "");
+    var mirrorFile = (GoombaBotConfig.apiMirrorMap && GoombaBotConfig.apiMirrorMap[runesPath]) ? String(GoombaBotConfig.apiMirrorMap[runesPath]) : "runes.json";
+    var mirrorUrl = mirrorBase ? (mirrorBase.replace(/\/+$/, "") + "/" + mirrorFile) : originBase + runesPath;
     var originUrl = originBase + runesPath;
     var relayUrl = relayBase + runesPath;
     function render(label, p, probeUrl) {
-      var lines = ["HTTP 진단 2026-12-30-s3-v2.2 / " + label, "URL: " + (probeUrl || originUrl)];
+      var lines = ["HTTP 진단 " + releaseTag + " / " + label, "URL: " + (probeUrl || originUrl)];
       var status = (p.status !== null && p.status !== undefined) ? p.status : "(없음)";
       lines.push("HTTP: " + status + (p.via ? " · 경로: " + p.via : ""));
       var keys = ["content-type", "server", "cf-ray", "cf-mitigated", "x-relay-upstream-status", "x-relay-duration-ms"];
@@ -62,11 +67,14 @@ GoombaBot.registerCommand("HTTP진단", {
       render("중계 / Java 기본 UA (Java/1.8.0_292)", GoombaBot.http.probe(relayUrl, { headers: { "User-Agent": "Java/1.8.0_292" } }), relayUrl);
       render("중계 / 최소 헤더(Android Chrome UA + Accept)", GoombaBot.http.probe(relayUrl, { headers: GoombaBotConfig.httpMinimalHeaders }), relayUrl);
     } else if (origin) {
-      render("원본 / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(originUrl, { headers: fullHeaders }), originUrl);
+      render("원본(2순위) / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(originUrl, { headers: fullHeaders }), originUrl);
+    } else if (mirrorOnly) {
+      render("미러(1순위) / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(mirrorUrl, { headers: fullHeaders, timeout: 20000 }), mirrorUrl);
     } else {
-      // 기본: 실제 봇이 쓰는 순서 그대로 - 1순위 원본 직접 → 2순위 중계 Worker
-      render("원본(1순위) / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(originUrl, { headers: fullHeaders }), originUrl);
-      render("중계(폴백) / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(relayUrl, { headers: fullHeaders }), relayUrl);
+      // 기본: 실제 봇이 쓰는 순서 그대로 - 1순위 미러 → 2순위 원본 직접 → 3순위 중계 Worker
+      render("미러(1순위) / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(mirrorUrl, { headers: fullHeaders, timeout: 20000 }), mirrorUrl);
+      render("원본(2순위) / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(originUrl, { headers: fullHeaders }), originUrl);
+      render("중계(3순위) / 브라우저(Android Chrome) 헤더", GoombaBot.http.probe(relayUrl, { headers: fullHeaders }), relayUrl);
     }
   }
 });
@@ -103,6 +111,11 @@ GoombaBot.registerCommand("HTTP진단", {
         var lines = [F.field("URL", r2.url)];
         if (!r2.ok) {
           lines.push(F.field("상태", F.emoji.red + " 실패 (" + r2.stage + ")"));
+          if (r2.mirror) lines.push(F.field("시도 순서", "미러(1순위) → 원본(2순위) → 중계(3순위)"));
+          if (r2.fallback) {
+            lines.push(F.field("원본/중계 폴백", r2.fallback.stage + (r2.fallback.statusCode ? " " + r2.fallback.statusCode : "") + (r2.fallback.via ? " · " + r2.fallback.via : "")));
+            if (r2.fallback.error) lines.push(F.field("폴백 에러", String(r2.fallback.error).substring(0, 160)));
+          }
           if (r2.statusCode !== undefined && r2.statusCode !== null) lines.push(F.field("HTTP 상태코드", r2.statusCode));
           if (r2.via) lines.push(F.field("요청 경로", r2.via));
           if (r2.responseHeaders) {
@@ -118,7 +131,7 @@ GoombaBot.registerCommand("HTTP진단", {
           if (r2.bodyHead) lines.push("", F.field("응답 앞부분", r2.bodyHead));
           if (r2.bodyTail) lines.push("", F.field("응답 끝부분", r2.bodyTail));
         } else {
-          lines.push(F.field("상태", F.emoji.green + " 성공"));
+          lines.push(F.field("상태", F.emoji.green + " 성공" + (r2.mirror ? " · 미러(1순위)" : (r2.mirrorFailed ? " · 원본/중계 폴백(미러 " + r2.mirrorFailed + ")" : ""))));
           if (r2.via) lines.push(F.field("요청 경로", r2.via));
           lines.push(F.field("최상위 형태", r2.topType));
           if (r2.topKeys) lines.push(F.field("최상위 키", r2.topKeys.join(", ")));
@@ -136,13 +149,14 @@ GoombaBot.registerCommand("HTTP진단", {
         return;
       }
 
-      var out = [F.emoji.admin + " API 진단 (요약 - 상세: !진단 1~" + targets.length + ")", ""];
+      var out = [F.emoji.admin + " API 진단 (요약 - 상세: !진단 1~" + targets.length + ")", "※ 1순위 GitHub 미러(raw) → 2순위 원본 → 3순위 중계", ""];
       for (var i = 0; i < targets.length; i++) {
         var rr = targets[i].base64Wrapped
           ? GoombaBot.http.inspectBase64Wrapped(targets[i].path, targets[i].timeout)
           : GoombaBot.http.inspect(targets[i].path, targets[i].timeout);
         var icon = rr.ok ? F.emoji.green : F.emoji.red;
-        var extra = rr.ok ? ("(" + rr.arrayCount + "건)") : ("(" + rr.stage + (rr.statusCode ? " " + rr.statusCode : "") + ")");
+        var route = rr.ok ? (rr.mirror ? "·미러" : (rr.mirrorFailed ? "·폴백" : (rr.via === "jsoup" || rr.via === "URLConnection" ? "·원본" : ""))) : "";
+        var extra = rr.ok ? ("(" + rr.arrayCount + "건" + route + ")") : ("(" + rr.stage + (rr.statusCode ? " " + rr.statusCode : "") + ")");
         out.push("[" + (i + 1) + "] " + icon + " " + targets[i].label + " " + extra);
       }
       chat.reply(out.join("\n"));
@@ -1914,6 +1928,133 @@ var JOB_SKILLCARDS = require("../data/job-skillcards.json");
   var AS_OF = JOB_DOC.asOf || "2026-12-30";
   var DETAIL_LIMIT = 900;
 
+  // ==========================================================================
+  // 2026-12-30-s3-v2.3 - 마법사 시즌3 임시 가이드 (작성자 pandaispanda · 2026-12-30 · 자료 4장)
+  //   에린넷 채용률(%)·위키DB 데이터(rune-tier.json)는 그대로 두고,
+  //   !법사 메인 카드의 개조/스탯 줄과 서브명령(!마법사 룬/개조/세공/스탯/펫/사이클)만
+  //   이 가이드로 보여준다. 이미지 원문 오타는 교정: 게시 → 계시, 불록 거울 → 볼록 거울.
+  // ==========================================================================
+  var MAGE_GUIDE = {
+    author: "pandaispanda",
+    asOf: "2026-12-30",
+    // 메인 카드 한 줄 요약(기존 16줄 카드 양식 유지)
+    cardRemodelLine: "\u2699\uFE0F 개조 123 / 계약 사용시 1236 \u00B7 세공 원방강 3줄+원방 2줄",
+    cardStatsLine: "\uD83D\uDCCA 주력(스위/브)\u00B7연+강\u00B7빠스 5,000 \u00B7 추 3,000 \u00B7 치 8,000",
+    runeGuide: [
+      "\uD83D\uDCCC 추천 룬 (임시 가이드)",
+      "\uD83D\uDC8D 장신구: 우레 + 종말 + 빙창(추천) / 우레 + 종말 + 서리가시",
+      "\u2694\uFE0F 무기 기존: 죽음(신화) 추천 \u00B7 계시(추천) \u00B7 타로르는 영광",
+      "   고대: 망령 군마(추천) \u00B7 환영 까마귀 \u00B7 유령 용 \u00B7 대지를 뒤덮는 날개(신화)",
+      "\uD83D\uDEE1\uFE0F 방어구 기존: 금 간 봉인(추천) \u00B7 무너진 경계(추천) \u00B7 바다뱀(추천) \u00B7 첫 번째 서약(추천) \u00B7 봉인술사(추천) \u00B7 용 사냥꾼(신화) \u00B7 무한한 탐욕 \u00B7 오팔 성배",
+      "   고대 겨울룬: 순은 거울(추천) \u00B7 오목 거울 \u00B7 볼록 거울",
+      "   고대 계절룬: 여름(추천) \u00B7 사라진 봄 \u00B7 스치는 가을 \u00B7 마지막 겨울",
+      "   고대 침식룬: 지어오는 한기(추천) \u00B7 금지된 계약(추천) \u00B7 어둠이 내린 바다(신화) 추천 \u00B7 그림자 \u00B7 검호 \u00B7 이면",
+      "\uD83D\uDD37 엠블럼 기존: 영원한 밤(추천) \u00B7 빛바랜 별(추천) \u00B7 위대함(추천)",
+      "   고대: 다섯 번째 계절(추천) \u00B7 과격함 \u00B7 변덕스러움 \u00B7 간교함",
+      "",
+      "\uD83D\uDCC8 원형룬 업글 우선순위 (어비스 재화)",
+      "\u2022 장신구: 딜스탯 2종류 강화 / 다른 부위와 달리 대체할 고대룬이 없음",
+      "\u2022 무기: 딜스탯 2종류 + 공격력까지 강화 / 겨울룬 등 조합을 준비 중이면 원형룬으로 바꿀 이유 없음",
+      "\u2022 선택: 죽음룬을 계속 쓸 예정 \u2192 무기부터 / 고대룬 채용 \u2192 장신구부터",
+      "",
+      "\uD83D\uDEAB 공성전차 비추천: 스택 2회\u00B7확률 20%로 발동률이 낮아 봉인술사\u00B7한기보다 메리트가 떨어짐",
+      "\u203B 테스트가 끝나지 않아 추천 룬이 추가\u00B7제외될 수 있어요 (추천은 절대적 기준 아님)"
+    ],
+    remodelLines: [
+      "\u203B 현재 다양한 개조가 테스트 중\uC774\uC5D0\uC694",
+      "",
+      "\uD83D\uDCCC 금지된 계약 사용 시",
+      "\u2022 (\u3131) 1 30 / 2 30 / 3 30 / 6 30 (자동 레벨업)",
+      "\u2022 (\u3134) 1 20 / 2 30 / 3 30 / 5 20 / 6 30 (자동 레벨업)",
+      "",
+      "\uD83D\uDCCC 금지된 계약 미사용 시",
+      "\u2022 (\u3131) 1 30 / 2 30 / 3 30",
+      "\u2022 (\u3134) 1 20 / 2 30 / 3 30 / 5 20",
+      "\u2022 (\u3137) 1 20 / 2 30 / 3 30 / 6 20",
+      "\u2022 (\uB77C) 2 30 / 3 30 / 5 20 / 6 20 (우사다님 추천)",
+      "",
+      "\u203B 개조\u00B7스탯\u00B7빠스에 따라 5스 후 2스 2연속이 안 되면 1스를 섞어 진행 (6413 5 212 등) \u2014 !마법사 사이클"
+    ],
+    engraveLines: [
+      "",
+      "\uD83D\uDC8E 원방강 대미지 3줄",
+      "   우레 원방 / 종말 원방강 / 빙창 원방강 / 4스 기본 연방",
+      "\uD83D\uDC8E 이외 두 줄은 원방 2줄",
+      "   원방 대미지 + 기타 쿨감 (원강도 기능하지만 원방보다는 약함)",
+      "",
+      "\u203B 위키DB: 원소\u00B7방해\u00B7강타 (원소강 논쟁)",
+      "\u203B 시즌2 태그: 원소 \u00B7 방해 \u00B7 연타/강타/소환"
+    ],
+    statsLines: [
+      "\uD83D\uDCCA 스탯별 최저선",
+      "\u2022 주력스탯(브레이크 또는 스위): 5,000 이상",
+      "\u2022 연타 + 강타 합산: 5,000 이상",
+      "\u2022 빠스(빠른 스킬): 5,000 이상",
+      "\u2022 추가타: 3,000 전후",
+      "\u2022 치명타: 8,000 전후 (치명타확률 8,000대 \u00B7 치명타피해 9,000대 구간이 효율 최고)",
+      "",
+      "\uD83C\uDFAF 주력스탯 선택 (목적 우선)",
+      "\u2022 일반 컨텐츠: 스위 \u2192 이후 연타/강타 중 부스탯 설정",
+      "\u2022 기갱: 브레이크 \u2192 이후 연타/강타/스위 중 부스탯 설정",
+      "",
+      "\uD83D\uDCDD 참고",
+      "\u2022 빠스: 캐속\u00B7스사속을 모두 포함. 캐속 패시브와 주력기 채널링 변경으로 시즌3 필수 스탯",
+      "\u2022 추가타: 추추가타로 필요성은 높아졌지만 치명타 비약 너프로 치확룬 비중이 높아져 간접 영향. 효율 자체는 높아 비율을 신중히 결정",
+      "\u2022 치명: 치확 8,000대 / 치피 9,000대 구간이 효율 최고, 세팅에 따라 추가 투자 가능",
+      "",
+      "\uD83D\uDCCB 4인 예시 스탯 (지력 \u00B7 치명타 \u00B7 빠른 스킬 \u00B7 추가타 \u00B7 브레이크)",
+      "\u2022 즐겜마법사: 9,006 \u00B7 8,677 \u00B7 7,716 \u00B7 3,097 \u00B7 3,505",
+      "\u2022 RUI: 8,650 \u00B7 8,668 \u00B7 5,335 \u00B7 4,525 \u00B7 6,262",
+      "\u2022 pandaispanda: 8,464 \u00B7 8,101 \u00B7 6,172 \u00B7 4,785 \u00B7 6,943",
+      "\u2022 우사다/법사다: 8,347 \u00B7 9,162 \u00B7 6,211 \u00B7 4,540 \u00B7 5,407"
+    ],
+    petLines: [
+      "\u203B 일반 컨텐츠와 기갱, 두 가지 목표에 따라 갈림",
+      "",
+      "\uD83D\uDC3E 일반: 햄찌 \u00B7 실독 \u00B7 담비 (모두 에픽)",
+      "\u2022 각 펫의 스탯은 다르지만 모두 법사에게 유효",
+      "\u2022 이중 신신신 효율은 실독\u00B7담비가 좋고, 스킬은 담비가 더 우수",
+      "\u2022 담비는 이후 기용할 기갱펫 돼지\u00B7펭권과 교체가 쉬운 편",
+      "",
+      "\uD83D\uDC3E 기갱: 돼지(레어) \u00B7 펭권(에픽)",
+      "\u2022 각 펫의 스탯은 다르지만 브레이크+@ 스탯으로 모두 기갱딜러에게 유효",
+      "\u2022 이중 신신신 효율은 펭권이 더 좋으나, 스킬 성능은 돼지가 높은 편",
+      "",
+      "\u2022 그 외 펫들도 장비 스탯 및 기타 조정을 통해 사용 가능"
+    ],
+    cycleLines: [
+      "\u203B 테스트 중인 예시 사이클",
+      "",
+      "\uD83D\uDCCC 일반 평딜",
+      "\u2022 (\u3131) 31212 5 31212 반복 + 마나 모자랄 시 조절",
+      "\u2022 (\u3134) 312 312 5 312 반복 + 마나 모자랄 시 조절",
+      "",
+      "\uD83D\uDCCC 궁 \u2014 궁 개조 적용",
+      "\u2022 (\u3131) 13 6 4 5 222 13 2 + 이후 쿨에 따라 사용",
+      "\u2022 (\u3134) 6 4 13 5 222 13 2 + 이후 쿨에 따라 사용",
+      "",
+      "\uD83D\uDCCC 궁 \u2014 노개조",
+      "\u2022 (\u3131) 134 6 2 5 22 13 2 + 이후 쿨에 따라 사용",
+      "\u203B 5스 후 2스 2연속이 안 되면 6413 5 212 등 1스를 섞어 진행",
+      "",
+      "\u2B50 즐겜마법사님 기준",
+      "\u2022 평딜: 23 위주 \u00B7 3번 빙창 메인딜(2번 못 써도 3번 우선, 마나 대비 대미지 계수)",
+      "\u2022 궁딜: 12 위주 \u00B7 2번 파이어레인 메인딜, 3번은 버프 (DPS 중시)",
+      "\u2022 1번은 이케인파워 패시브 트리거로만 사용",
+      "\u2022 빙창 버프가 끊기지 않게 시전 후 8초 이내 재사용",
+      "",
+      "\uD83D\uDEE0 스킬 기초",
+      "\u2022 4번: 밤축 트리거 \u2014 타이밍 조절 가능",
+      "\u2022 5번: 마나쉴드(댐감 50%+CC기 1회 방어) 20초 + 마나회복, 쿨감 5초",
+      "\u2022 123 반복 시 공증\u00B7지속딜\u00B7엠블럼 패시브가 고르게 발동 \u2192 2스 전 13스",
+      "\u2022 3스 빙창: 원소피해 증가 버프 + 마나소모 증가 디버프, 2스 전 버프겸 딜",
+      "\u2022 궁: 모션 3초 \u2014 브약\u00B7침식에 맞춰 미리 사용",
+      "",
+      "\uD83D\uDD25 종말룬(파이어레인) 대세: 채용률 80%+ \u2014 마나 관리 편의성, 무난한 딜사이클, 딜 상승, 빠른 스킬 전개",
+      "\u2022 채널링이라 스킬 사이 마나가 아껴지고 딜은 올라 마나 회복 시간이 벌어짐"
+    ]
+  };
+
   /** 직업 아이콘 - 목록/헤더 표시용. */
   var JOB_ICONS = {
     "전사": "⚔️", "대검전사": "⚔️", "검술사": "\uD83D\uDDE1", "기사": "\uD83D\uDEE1",
@@ -2198,8 +2339,14 @@ var JOB_SKILLCARDS = require("../data/job-skillcards.json");
     lines.push("🛡️ 방어구  " + topSlotText(jobName, "armor", 3));
     lines.push("");
 
-    lines.push("⚙️ " + remodelShort(w) + " · " + cardEngrave(w));
-    lines.push("📊 " + cardStatsText(w));
+    if (jobName === "마법사") {
+      // ⚠️ 2026-12-30-s3-v2.3 - 마법사는 pandaispanda 임시 가이드 요약(개조·보석·스탯)으로 교체
+      lines.push(MAGE_GUIDE.cardRemodelLine);
+      lines.push(MAGE_GUIDE.cardStatsLine);
+    } else {
+      lines.push("⚙️ " + remodelShort(w) + " · " + cardEngrave(w));
+      lines.push("📊 " + cardStatsText(w));
+    }
     var skillNames = [];
     var sk = w.new_s3_skills || [];
     for (var si = 0; si < sk.length; si++) skillNames.push(sk[si].name);
@@ -2210,13 +2357,8 @@ var JOB_SKILLCARDS = require("../data/job-skillcards.json");
     return lines.join("\n");
   }
 
-  /** 상세: !직업명 룬 (룬티어/티어/채용률 별칭) - 승인된 !전사 룬 포맷(809자) */
-  function buildRuneDetail(jobName) {
-    var w = JOBS[jobName];
-    if (!w) return jobIcon(jobName) + " " + jobName + " 룬\n\n아직 준비 중이에요";
-    var lines = [];
-    lines.push("※ + 원형룬 · (고대) 고대룬 · (신규) 시즌3 신규 · 동명 룬은 합산 %");
-    lines.push("");
+  /** 룬 상세 공통: 슬롯별 에린넷 채용률 + 신규 장신구 + 시즌 스킬 + 안내줄 */
+  function pushRuneRateLines(lines, jobName, w) {
     var slots = [["accessory", "💍 장신구"], ["weapon", "⚔️ 무기"], ["emblem", "🔷 엠블럼"], ["armor", "🛡️ 방어구"]];
     for (var s = 0; s < slots.length; s++) {
       var merged = (w[slots[s][0]] && w[slots[s][0]].merged) || [];
@@ -2244,6 +2386,24 @@ var JOB_SKILLCARDS = require("../data/job-skillcards.json");
     for (var si = 0; si < sk.length; si++) skillNames.push(sk[si].name);
     lines.push("🆕 시즌 스킬 " + skillNames.join(" · "));
     lines.push("📖 !" + jobName + " · !" + jobName + " 개조 · !" + jobName + " 세공");
+  }
+
+  /** 상세: !직업명 룬 (룬티어/티어/채용률 별칭) - 승인된 !전사 룬 포맷(809자) */
+  function buildRuneDetail(jobName) {
+    var w = JOBS[jobName];
+    if (!w) return jobIcon(jobName) + " " + jobName + " 룬\n\n아직 준비 중이에요";
+    if (jobName === "마법사") {
+      // ⚠️ 2026-12-30-s3-v2.3 - 에린넷 채용률(%)은 그대로 두고, 추천 룬·업글 우선순위는 pandaispanda 임시 가이드로 보여준다
+      var mlines = ["※ + 원형룬 · (고대) 고대룬 · (신규) 시즌3 신규 · 동명 룬은 합산 %", ""];
+      for (var g = 0; g < MAGE_GUIDE.runeGuide.length; g++) mlines.push(MAGE_GUIDE.runeGuide[g]);
+      mlines.push("", "📊 에린넷 채용률 (2026-12-30)");
+      pushRuneRateLines(mlines, jobName, w);
+      return { header: jobIcon(jobName) + " " + jobName + " 룬 · 기준 " + AS_OF + " (에린넷 채용률 / pandaispanda 임시 가이드)", lines: mlines };
+    }
+    var lines = [];
+    lines.push("※ + 원형룬 · (고대) 고대룬 · (신규) 시즌3 신규 · 동명 룬은 합산 %");
+    lines.push("");
+    pushRuneRateLines(lines, jobName, w);
     var header = jobIcon(jobName) + " " + jobName + " 룬 · 기준 " + AS_OF + " (에린넷 채용률 / 위키DB)";
     return { header: header, lines: lines };
   }
@@ -2395,7 +2555,24 @@ var JOB_SKILLCARDS = require("../data/job-skillcards.json");
     return { header: lines[0], lines: lines.slice(1) };
   }
 
+  /** ⚠️ 2026-12-30-s3-v2.3 - 마법사 전용 서브명령 (pandaispanda 시즌3 임시 가이드). 없으면 null → 기존 빌더. */
+  function buildMageDetail(kind) {
+    var g = MAGE_GUIDE;
+    var base = jobIcon("마법사") + " 마법사 ";
+    var tag = " · 기준 " + g.asOf + " (pandaispanda 임시 가이드)";
+    if (kind === "개조") return { header: base + "개조" + tag, lines: g.remodelLines.slice(0) };
+    if (kind === "세공") return { header: base + "세공" + tag, lines: g.engraveLines.slice(0) };
+    if (kind === "스탯") return { header: base + "스탯" + tag, lines: g.statsLines.slice(0) };
+    if (kind === "펫") return { header: base + "펫" + tag, lines: g.petLines.slice(0) };
+    if (kind === "사이클") return { header: base + "사이클" + tag, lines: g.cycleLines.slice(0) };
+    return null;
+  }
+
   function detailResult(jobName, kind) {
+    if (jobName === "마법사") {
+      var mage = buildMageDetail(kind);
+      if (mage) return mage;
+    }
     if (kind === "룬") return buildRuneDetail(jobName);
     if (kind === "개조") return buildRemodelDetail(jobName);
     if (kind === "세공") return buildEngravingDetail(jobName);
@@ -2897,6 +3074,8 @@ GoombaBot.provider = GoombaBot.provider || {};
   GoombaBot.provider.resetMarketCatalog = function () {
     getMarketCatalog.reset();
     GoombaBot.storage.remove("market_catalog");
+    // ⚠️ 2026-12-30-s3-v2.3 - 미러(시세 스냅샷) 메모리 캐시도 함께 비워야 "!시세 새로고침"이 최신 미러를 읽는다
+    if (GoombaBot.http && GoombaBot.http.resetMirrorCache) GoombaBot.http.resetMirrorCache();
   };
 })();
 
@@ -6386,6 +6565,18 @@ GoombaBot.http = (function () {
   }
   function recordCall(url) {
     var key = String(url);
+    // ⚠️ 2026-12-30-s3-v2.3 - 미러(raw.githubusercontent.com/data/live/파일명) 호출은
+    // 해당 API 경로(/runes 등)로 집계해서 !속도진단의 누적 호출 횟수가 기존과 같이 보이게 한다.
+    var mirrorBase = String(GoombaBotConfig.apiMirrorBase || "");
+    if (mirrorBase && key.indexOf(mirrorBase) === 0) {
+      var mfile = key.substring(mirrorBase.length).replace(/^\/+/, "").split("?")[0];
+      var mmap = GoombaBotConfig.apiMirrorMap || {};
+      for (var mp in mmap) {
+        if (mmap.hasOwnProperty(mp) && String(mmap[mp]) === mfile) { key = mp; break; }
+      }
+      callCounts[key] = (callCounts[key] || 0) + 1;
+      return;
+    }
     var bases = apiBases();
     for (var i = 0; i < bases.length; i++) {
       if (key.indexOf(bases[i]) === 0) { key = key.substring(bases[i].length); break; }
@@ -6514,18 +6705,196 @@ GoombaBot.http = (function () {
    * 모든 베이스가 실패하면 각 베이스의 오류 문구를 모두 담아 던진다("HTTP 403" 문구가 그대로
    * 포함되므로 도감 보관본 폴백/진단 표시도 기존과 동일하게 동작).
    */
+  // =========================================================================
+  // 2026-12-30-s3-v2.3 - GitHub Actions 미러(data/live/*.json) 1순위 읽기
+  // -------------------------------------------------------------------------
+  // 실기기에서 원본(mabimobi.life)도 중계 Worker도 Cloudflare 403 이 나와서,
+  // GitHub Actions 가 20분마다 원본 11개 엔드포인트를 받아 커밋하는 data/live/*.json 을
+  // raw.githubusercontent.com 에서 1순위로 읽는다. 미러가 없거나 실패하면 기존 코드
+  // 그대로 원본(apiBase) → 중계(apiFallbackBases) 순으로 자동 폴백한다.
+  // =========================================================================
+  var mirrorMemory = {}; // pathname -> { at, data } (시세는 페이지 요청이 여러 번이라 재다운로드 방지)
+  var MIRROR_MEMO_TTL_MS = 60 * 1000;
+
+  function splitMirrorPath(path) {
+    var p = String(path);
+    var qi = p.indexOf("?");
+    if (qi === -1) return { pathname: p, query: "" };
+    return { pathname: p.substring(0, qi), query: p.substring(qi + 1) };
+  }
+
+  function parseQueryString(query) {
+    var out = {};
+    if (!query) return out;
+    var parts = String(query).split("&");
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      if (!part) continue;
+      var eq = part.indexOf("=");
+      var k = eq === -1 ? part : part.substring(0, eq);
+      var v = eq === -1 ? "" : part.substring(eq + 1);
+      try { v = decodeURIComponent(String(v).replace(/\+/g, " ")); } catch (e1) {}
+      try { k = decodeURIComponent(k); } catch (e2) {}
+      out[k] = v;
+    }
+    return out;
+  }
+
+  /** path(쿼리 포함 가능)가 미러 대상이면 { pathname, query, file } 을 돌려준다. 아니면 null. */
+  function mirrorEntryFor(path) {
+    var map = GoombaBotConfig.apiMirrorMap || {};
+    if (!map || !GoombaBotConfig.apiMirrorBase) return null;
+    var sp = splitMirrorPath(path);
+    if (!map.hasOwnProperty(sp.pathname)) return null;
+    return { pathname: sp.pathname, query: sp.query, file: String(map[sp.pathname]) };
+  }
+
+  function mirrorUrlFor(file) {
+    var base = String(GoombaBotConfig.apiMirrorBase || "");
+    if (!base) return null;
+    if (base.charAt(base.length - 1) === "/") base = base.substring(0, base.length - 1);
+    return base + "/" + String(file);
+  }
+
+  /** 미러 응답이 유효한 JSON 이고 비어 있지 않은지. 배열 필드가 있으면 그중 하나라도 내용이 있어야 한다. */
+  function isUsableMirrorData(data) {
+    if (data === null || data === undefined) return false;
+    if (Object.prototype.toString.call(data) === "[object Array]") return data.length > 0;
+    if (typeof data !== "object") return false;
+    var hasArray = false, hasItem = false, hasScalar = false;
+    for (var k in data) {
+      if (!data.hasOwnProperty(k)) continue;
+      var v = data[k];
+      if (Object.prototype.toString.call(v) === "[object Array]") {
+        hasArray = true;
+        if (v.length > 0) hasItem = true;
+      } else if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        hasScalar = true;
+      }
+    }
+    if (hasArray) return hasItem;
+    return hasScalar;
+  }
+
+  /**
+   * 미러 스냅샷에 쿼리를 적용한다.
+   * - /market/prices?search=... → 이름 부분일치 필터(원본 API와 같은 동작)
+   * - limit/offset → items 배열을 잘라서 반환
+   *   (봇의 fetchAllMarketPrices 는 limit=200&offset=0,200,400... 으로 페이지를 끝까지 읽는다.
+   *    미러는 전 품목 스냅샷을 하나의 파일로 갖고 있으므로 여기서 페이지 슬라이스를 만든다)
+   * 원본 데이터 객체를 변형하지 않고 새 객체를 만들어 돌려준다.
+   */
+  function applyMirrorQuery(pathname, query, data) {
+    if (!query) return data;
+    var q = parseQueryString(query);
+    var items = null;
+    if (Object.prototype.toString.call(data) === "[object Array]") items = data;
+    else if (data && data.items && Object.prototype.toString.call(data.items) === "[object Array]") items = data.items;
+    if (!items) return data;
+
+    var search = q.search;
+    if (pathname === "/market/prices" && search !== undefined && String(search) !== "") {
+      var needle = String(search).toLowerCase();
+      var filtered = [];
+      for (var i = 0; i < items.length; i++) {
+        var nm = String((items[i] && items[i].name) || "").toLowerCase();
+        if (nm.indexOf(needle) !== -1) filtered.push(items[i]);
+      }
+      var outS = {};
+      for (var ks in data) { if (data.hasOwnProperty(ks)) outS[ks] = data[ks]; }
+      outS.items = filtered;
+      outS.total = filtered.length;
+      return outS;
+    }
+
+    var hasLimit = q.limit !== undefined && String(q.limit) !== "";
+    var hasOffset = q.offset !== undefined && String(q.offset) !== "";
+    if (!hasLimit && !hasOffset) return data;
+
+    var limit = hasLimit ? parseInt(q.limit, 10) : items.length;
+    var offset = hasOffset ? parseInt(q.offset, 10) : 0;
+    if (isNaN(limit) || limit < 0) limit = items.length;
+    if (isNaN(offset) || offset < 0) offset = 0;
+    // 원본 API 는 /market/prices 의 limit 를 500 으로 제한한다
+    if (pathname === "/market/prices" && limit > 500) limit = 500;
+    var sliced = items.slice(offset, offset + limit);
+    var out = {};
+    for (var k in data) { if (data.hasOwnProperty(k)) out[k] = data[k]; }
+    out.items = sliced;
+    return out;
+  }
+
+  /** 미러 파일을 실제로 받아 파싱한다. 실패하면 예외를 던진다(호출부가 원본/중계로 폴백). */
+  function loadMirrorData(entry, timeoutMs, options) {
+    options = options || {};
+    var url = mirrorUrlFor(entry.file);
+    if (!url) throw new Error("[GoombaBot] 미러 주소 없음");
+    var useMemo = entry.pathname === "/market/prices";
+    if (useMemo) {
+      var memo = mirrorMemory[entry.pathname];
+      if (memo && (Date.now() - memo.at) < MIRROR_MEMO_TTL_MS) return memo.data;
+    }
+    var t = timeoutMs || DEFAULT_TIMEOUT_MS;
+    recordCall(url);
+    var res = performRequest(url, t, mergeHeaders(options.headers), options);
+    if (!res.ok) {
+      if (!options._mirrorRetried && isTimeoutError(res.error)) {
+        GoombaBot.log("[GoombaBot] 미러 timeout - 더 긴 대기시간으로 재시도: " + url);
+        var retryOpts = {};
+        for (var rk in options) { if (options.hasOwnProperty(rk)) retryOpts[rk] = options[rk]; }
+        retryOpts._mirrorRetried = true;
+        return loadMirrorData(entry, Math.max(t * 2, HEAVY_TIMEOUT_MS), retryOpts);
+      }
+      throw new Error("[GoombaBot] 미러 HTTP 요청 실패" + (res.status !== null && res.status !== undefined ? " (HTTP " + res.status + ")" : "") + ": " + url + " - " + (res.error || "알 수 없는 오류"));
+    }
+    var data;
+    try {
+      data = JSON.parse(res.body);
+    } catch (parseError) {
+      var preview = res.body ? String(res.body).substring(0, 120) : "(빈 응답)";
+      throw new Error("[GoombaBot] 미러 JSON 파싱 실패 (" + res.via + "): " + url + " - 응답 미리보기: " + preview);
+    }
+    if (!isUsableMirrorData(data)) throw new Error("[GoombaBot] 미러 응답이 비어 있음: " + url);
+    if (useMemo) mirrorMemory[entry.pathname] = { at: Date.now(), data: data };
+    return data;
+  }
+
+  function getJsonFromMirror(entry, options) {
+    options = options || {};
+    var url = mirrorUrlFor(entry.file);
+    var data = loadMirrorData(entry, options.timeout || DEFAULT_TIMEOUT_MS, options);
+    var out = applyMirrorQuery(entry.pathname, entry.query, data);
+    if (!isUsableMirrorData(out)) throw new Error("[GoombaBot] 미러 응답이 비어 있음: " + url);
+    return out;
+  }
+
   function getJson(path, options) {
+    path = String(path);
+    // ⚠️ 2026-12-30-s3-v2.3 - 1순위: GitHub Actions 미러(raw.githubusercontent.com)
+    var mirrorEntry = mirrorEntryFor(path);
+    var mirrorError = null;
+    if (mirrorEntry) {
+      try {
+        return getJsonFromMirror(mirrorEntry, options);
+      } catch (e0) {
+        mirrorError = describeError(e0);
+        GoombaBot.log("[GoombaBot] 미러 경로 실패 - 원본/중계로 폴백: " + path + " : " + mirrorError);
+      }
+    }
+    // 2순위 원본(apiBase) → 3순위 중계(apiFallbackBases)
     var bases = apiBases();
     var errors = [];
     for (var i = 0; i < bases.length; i++) {
       try {
-        return getJsonFromUrl(bases[i] + String(path), options);
+        return getJsonFromUrl(bases[i] + path, options);
       } catch (e) {
         errors.push(describeError(e));
         GoombaBot.log("[GoombaBot] API 경로 실패 (" + bases[i] + "): " + describeError(e));
       }
     }
-    throw new Error("[GoombaBot] HTTP 요청 실패: " + errors.join(" / "));
+    var allErrors = errors.slice(0);
+    if (mirrorError) allErrors.unshift("미러: " + mirrorError);
+    throw new Error("[GoombaBot] HTTP 요청 실패: " + allErrors.join(" / "));
   }
 
   /**
@@ -6580,14 +6949,66 @@ GoombaBot.http = (function () {
     };
   }
 
-  /** ⚠️ 2026-12-30-s3-v2.2 - 원본 직접 → 중계 Worker 순서로 시도하고, 성공한 결과를 돌려준다. 전부 실패하면 첫 실패 결과. */
+  /**
+   * ⚠️ 2026-12-30-s3-v2.3 - !진단 전용 미러 점검: raw.githubusercontent.com 의 data/live/*.json 을
+   * 실제로 받아(응답 본문을 모두 받아 JSON.parse) 검사한다. 실패하면 ok:false 를 돌려주고
+   * inspect() 가 기존 원본/중계 경로로 폴백한다.
+   */
+  function inspectMirrorOnce(entry, timeoutMs) {
+    var url = mirrorUrlFor(entry.file);
+    recordCall(url);
+    var res = performRequest(url, timeoutMs || DEFAULT_TIMEOUT_MS, mergeHeaders(null), {});
+    if (!res.ok) {
+      var failBody = res.body ? String(res.body) : "";
+      return {
+        ok: false, stage: "mirror-request", url: url, statusCode: res.status, error: res.error,
+        via: res.via, mirror: true, responseHeaders: res.headers || {}, attempts: res.attempts || [],
+        bodyHead: failBody ? failBody.substring(0, 200) : undefined,
+        bodyTail: failBody.length > 200 ? failBody.substring(Math.max(0, failBody.length - 200)) : undefined
+      };
+    }
+    var parsed;
+    try {
+      parsed = JSON.parse(res.body);
+    } catch (parseError) {
+      var fullText = res.body ? String(res.body) : "";
+      return {
+        ok: false, stage: "mirror-parse", url: url, error: describeError(parseError), mirror: true,
+        bodyLength: fullText.length, bodyHead: fullText ? fullText.substring(0, 200) : "(빈 응답)"
+      };
+    }
+    if (!isUsableMirrorData(parsed)) {
+      return { ok: false, stage: "mirror-empty", url: url, error: "미러 응답이 비어 있음", mirror: true, via: res.via, responseHeaders: res.headers || {} };
+    }
+    var shaped = applyMirrorQuery(entry.pathname, entry.query, parsed);
+    var topType = Object.prototype.toString.call(shaped) === "[object Array]" ? "array" : (typeof shaped === "object" ? "object" : typeof shaped);
+    var topKeys = topType === "object" ? Object.keys(shaped) : null;
+    var arr = GoombaBot.http.toArray(shaped);
+    var firstItemKeys = (arr.length > 0 && arr[0] && typeof arr[0] === "object") ? Object.keys(arr[0]) : null;
+    return {
+      ok: true, stage: "done", url: url, topType: topType, topKeys: topKeys, arrayCount: arr.length,
+      firstItemKeys: firstItemKeys, debugInfo: null, via: res.via, mirror: true, responseHeaders: res.headers || {}
+    };
+  }
+
+  /** ⚠️ 2026-12-30-s3-v2.3 - 1순위 미러(raw.githubusercontent.com) → 2순위 원본 → 3순위 중계 Worker.
+   *  전부 실패하면 미러 실패 결과를 돌려주고, 그 안에 fallback(원본/중계 첫 실패)을 담는다. */
   function inspect(path, timeoutMs) {
-    var bases = apiBases();
+    var mirror = mirrorEntryFor(path);
     var firstFail = null;
+    if (mirror) {
+      var mr = inspectMirrorOnce(mirror, timeoutMs);
+      if (mr.ok) return mr;
+      firstFail = mr;
+    }
+    var bases = apiBases();
     for (var i = 0; i < bases.length; i++) {
       var r = inspectOnce(bases[i], path, timeoutMs);
-      if (r.ok) return r;
+      if (r.ok) { r.mirrorFailed = firstFail ? firstFail.stage : null; return r; }
       if (!firstFail) firstFail = r;
+      else if (firstFail.mirror && !firstFail.fallback) {
+        firstFail.fallback = { url: r.url, stage: r.stage, statusCode: r.statusCode, via: r.via, error: r.error };
+      }
     }
     return firstFail;
   }
@@ -6821,7 +7242,8 @@ GoombaBot.http = (function () {
   return {
     getJson: getJson, getJsonFromUrl: getJsonFromUrl, getRawText: getRawText, inspect: inspect,
     inspectBase64Wrapped: inspectBase64Wrapped, base64Decode: base64Decode, callCounts: callCounts,
-    probe: probe
+    probe: probe,
+    resetMirrorCache: function () { mirrorMemory = {}; }
   };
 })();
 
@@ -7000,7 +7422,7 @@ var GoombaBotConfig = {
 
   // ⚠️ 매 빌드마다 Claude가 이 값을 새로 바꾼다 - "!버전"으로 확인해서, 실제
   // GitHub에 올라간 코드가 지금 이야기 중인 최신 코드가 맞는지 확실히 구분하기 위함.
-  buildVersion: "2026-12-30-s3-v2.2",
+  buildVersion: "2026-12-30-s3-v2.3",
 
   // ⚠️ 사용자가 확인한 API들이 전부 "/d/api/v1/..." 형태라, 이전 프로젝트에서 확인된
   // mabimobi.life와 같은 사이트로 보고 이 베이스 URL을 사용합니다. 다르다면 이 값만 고치면
@@ -7012,8 +7434,28 @@ var GoombaBotConfig = {
   // 아래 endpoints 값들은 원본(https://mabimobi.life/d/api/v1/...)과 중계 Worker 모두에서
   // 동일하게 동작한다.
   apiBase: "https://mabimobi.life/d/api/v1",
-  // 1순위(apiBase)가 실패(403/타임아웃 등)하면 순서대로 시도하는 예비 베이스
+  // 원본(2순위)도 실패(403/타임아웃 등)하면 순서대로 시도하는 예비 베이스(3순위: 중계 Worker)
   apiFallbackBases: ["https://goombabot-relay.schl410.workers.dev"],
+
+  // ⚠️ 2026-12-30-s3-v2.3 - 실기기에서 원본(mabimobi.life)도 중계 Worker도 403(Cloudflare)이 나서,
+  // GitHub Actions가 약 20분마다 원본 11개 엔드포인트를 받아 커밋하는 data/live/*.json 미러를
+  // 1순위로 읽는다. raw.githubusercontent.com(Fastly)은 !로더업데이트(1.5MB)가 매번 100% 성공하는 경로다.
+  // 미러 파일이 없거나 실패하면 기존처럼 원본(apiBase) → 중계(apiFallbackBases) 순으로 자동 폴백한다.
+  // ⚠️ apiMirrorMap 의 경로는 endpoints 의 값(쿼리 없는 경로)과 정확히 같아야 한다.
+  apiMirrorBase: "https://raw.githubusercontent.com/schl410-hub/GoombaBot/main/data/live",
+  apiMirrorMap: {
+    "/runes": "runes.json",
+    "/rune-words/catalog": "rune-words.json",
+    "/enchants": "enchants.json",
+    "/artifacts": "artifacts.json",
+    "/titles/catalog": "titles.json",
+    "/items": "items.json",
+    "/notices": "notices.json",
+    "/maintenance-status": "maintenance-status.json",
+    "/deep-hole-config": "deep-hole-config.json",
+    "/market/prices": "market-prices.json",
+    "/main/articles": "main-articles.json"
+  },
 
   endpoints: {
     runes: "/runes",

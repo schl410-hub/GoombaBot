@@ -1,0 +1,106 @@
+{
+  "schema": "goombabot-api-mirror-v1",
+  "source": "https://mabimobi.life/d/api/v1",
+  "updatedAt": "2026-12-30T02:44:31Z",
+  "endpoints": {
+    "runes": {
+      "file": "runes.json",
+      "path": "/runes",
+      "status": "ok",
+      "httpStatus": 200,
+      "bytes": 4052056,
+      "updatedAt": "2026-12-30T02:44:31Z",
+      "count": 2148
+    },
+    "runeWords": {
+      "file": "rune-words.json",
+      "path": "/rune-words/catalog",
+      "status": "ok",
+      "httpStatus": 200,
+      "bytes": 287885,
+      "updatedAt": "2026-12-30T02:44:31Z",
+      "count": 235
+    },
+    "enchants": {
+      "file": "enchants.json",
+      "path": "/enchants",
+      "status": "ok",
+      "httpStatus": 200,
+      "bytes": 96399,
+      "updatedAt": "2026-12-30T02:44:31Z",
+      "count": 82
+    },
+    "artifacts": {
+      "file": "artifacts.json",
+      "path": "/artifacts",
+      "status": "ok",
+      "httpStatus": 200,
+      "bytes": 79400,
+      "updatedAt": "2026-12-30T02:44:31Z",
+      "count": 65
+    },
+    "titles": {
+      "file": "titles.json",
+      "path": "/titles/catalog",
+      "status": "ok",
+      "httpStatus": 200,
+      "bytes": 213854,
+      "updatedAt": "2026-12-30T02:44:31Z",
+      "count": 320
+    },
+    "items": {
+      "file": "items.json",
+      "path": "/items",
+      "status": "ok",
+      "httpStatus": 200,
+      "bytes": 14306,
+      "updatedAt": "2026-12-30T02:44:31Z",
+      "count": 10238
+    },
+    "notices": {
+      "file": "notices.json",
+      "path": "/notices",
+      "status": "ok",
+      "httpStatus": 200,
+      "bytes": 23071,
+      "updatedAt": "2026-12-30T02:44:31Z",
+      "count": 20
+    },
+    "maintenanceStatus": {
+      "file": "maintenance-status.json",
+      "path": "/maintenance-status",
+      "status": "ok",
+      "httpStatus": 200,
+      "bytes": 125,
+      "updatedAt": "2026-12-30T02:44:31Z",
+      "count": 0
+    },
+    "deepHoleConfig": {
+      "file": "deep-hole-config.json",
+      "path": "/deep-hole-config",
+      "status": "ok",
+      "httpStatus": 200,
+      "bytes": 191,
+      "updatedAt": "2026-12-30T02:44:31Z",
+      "count": 2
+    },
+    "mainArticles": {
+      "file": "main-articles.json",
+      "path": "/main/articles",
+      "status": "ok",
+      "httpStatus": 200,
+      "bytes": 30200,
+      "updatedAt": "2026-12-30T02:44:31Z",
+      "count": 48
+    },
+    "marketPrices": {
+      "file": "market-prices.json",
+      "path": "/market/prices",
+      "status": "ok",
+      "httpStatus": 200,
+      "bytes": 766451,
+      "updatedAt": "2026-12-30T02:44:31Z",
+      "count": 3569
+    }
+  }
+}
