@@ -1398,6 +1398,18 @@ GoombaBot.provider = GoombaBot.provider || {};
     var n = Math.ceil((now - baseTime) / ABYSS_INTERVAL_MS);
     return baseTime + n * ABYSS_INTERVAL_MS;
   }
+  /** ⚠️ 2026-12-31-s3-v2.3.2 - now보다 '엄격히 미래'인 유효 회차만 돌려준다(이미 지난 회차는 절대 돌려주지 않는다).
+   *  · 지금(first-run/기준시각 변경)이면 after=null, · 회차를 하나 소비한 뒤 다음 회차로 넘길 때는 after=직전 회차.
+   *  기존에는 record.forOccurrence가 과거에 머문 채 sentStages가 덜 차 있으면 그 과거 회차로
+   *  '생성 30분 전'이 21시간 뒤에 발송됐다 → 미래 회차만 다루도록 바꿨다. */
+  function computeNextFutureOccurrence(baseTime, now, after) {
+    var next = computeNextAbyssOccurrence(baseTime, now);
+    if (next <= now) next += ABYSS_INTERVAL_MS; // base와 정확히 같은 순간(msUntil=0)도 이번 회차는 끝난 것으로 본다
+    if (after && next <= after) {
+      next += (Math.floor((after - next) / ABYSS_INTERVAL_MS) + 1) * ABYSS_INTERVAL_MS;
+    }
+    return next;
+  }
 
   /**
    * ⚠️ 알림 단계 정의 - 시간이 큰 순서대로. 각 단계의 ms는 "이 시간 이하로 남으면
@@ -1425,6 +1437,16 @@ GoombaBot.provider = GoombaBot.provider || {};
     { key: "15min", ms: 15 * 60000, message: function (next) { return buildAbyssStageMessage(next, 15); } }
   ];
 
+  /** ⚠️ 2026-12-31-s3-v2.3.2 - 지금 남은 시간(msUntil > 0)에 맞는 '가장 타이트한' 단계 하나를 고른다.
+   *  예) 29분 남음 → 30분 단계 / 14분 남음 → 15분 단계 / 15분 넘게 남음 → -1(발송 안 함).
+   *  (ABYSS_STAGES는 ms가 큰 순서대로 들어있으므로 뒤에서부터 찾는다) */
+  function pickAbyssStageIndex(msUntil) {
+    for (var i = ABYSS_STAGES.length - 1; i >= 0; i--) {
+      if (msUntil <= ABYSS_STAGES[i].ms) return i;
+    }
+    return -1;
+  }
+
   /** 지금 이 순간(now) 기준으로, next 발생시각까지 이미 지나버린 단계들은 "보낸 것"으로
    * 선반영해서 나중에 뒤늦게 쏟아지지 않게 한다(예: 8분 전에 등록하면 30/15분 단계는
    * 조용히 건너뛰고 5분/시작만 남긴다). */
@@ -1451,32 +1473,49 @@ GoombaBot.provider = GoombaBot.provider || {};
       // 발생시각을 살짝이라도 지나는 순간 computeNextAbyssOccurrence가 36시간 15분
       // 뒤의 "그 다음 회차"로 넘어가버려서 "시작 시각" 알림을 사실상 절대 못 잡는다
       // (체크 주기가 그 찰나의 순간과 정확히 겹칠 확률이 거의 없기 때문). 그래서
-      // "지금 추적 중인 회차"를 그대로 유지하다가, 그 회차의 4단계를 전부 보낸
-      // 뒤에만 다음 회차로 넘어가도록 바꿨다.
+      // "지금 추적 중인 회차"를 그대로 유지하다가, 그 회차의 단계를 다 보낸
+      // 뒤에만 다음 회차로 넘어간다.
+      // ⚠️ 2026-12-31-s3-v2.3.2 - 단, 추적 중인 회차가 '이미 지나갔으면(msUntil <= 0)'
+      // 단계가 덜 찼어도 그 회차는 버리고 다음 '미래' 회차만 계산한다. 기존 코드는
+      // record.forOccurrence가 과거(예: 2026-12-31 04:41)에 머문 채 sentStages가 비어 있으면
+      // msUntil(약 -21시간) <= 30분 이 항상 참이 돼서 "어비스 구멍 생성 30분 전입니다"를
+      // 21시간 늦게 발송했다(뒷북 알림).
       var target;
       if (!record || !record.forOccurrence) {
-        target = computeNextAbyssOccurrence(baseTime, now);
+        target = computeNextFutureOccurrence(baseTime, now, null);
         record = { forOccurrence: target, sentStages: [] };
       } else {
         target = record.forOccurrence;
-        if (record.sentStages.length >= ABYSS_STAGES.length) {
-          target = target + ABYSS_INTERVAL_MS;
-          while (target < now - ABYSS_INTERVAL_MS) target += ABYSS_INTERVAL_MS; // 봇이 오래 꺼져있었을 때 대비 안전장치
+        if (!record.sentStages || typeof record.sentStages.length !== "number") record.sentStages = [];
+        if (record.sentStages.length >= ABYSS_STAGES.length || target - now <= 0) {
+          target = computeNextFutureOccurrence(baseTime, now, target);
+          // 이미 시점이 지난 단계는 선반영해두는 기존 방식 그대로(뒤늦게 몰아서 나가지 않게)
           record = { forOccurrence: target, sentStages: buildAlreadyPassedStages(target, now) };
         }
       }
 
       var msUntil = target - now;
-      for (var i = 0; i < ABYSS_STAGES.length; i++) {
-        var stage = ABYSS_STAGES[i];
-        if (msUntil <= stage.ms && record.sentStages.indexOf(stage.key) === -1) {
-          record.sentStages.push(stage.key);
-          GoombaBot.storage.write("abyss_alerted_stages", record);
-          return stage.message(target);
-        }
+      // 미래 시각이라도 정상 범위(0 < msUntil <= 30분)일 때만 발송한다.
+      var stageIndex = (msUntil > 0) ? pickAbyssStageIndex(msUntil) : -1;
+      if (stageIndex === -1) {
+        GoombaBot.storage.write("abyss_alerted_stages", record);
+        return null;
       }
-      GoombaBot.storage.write("abyss_alerted_stages", record); // target/sentStages가 방금 갱신됐을 수 있으니 저장
-      return null;
+
+      var stage = ABYSS_STAGES[stageIndex];
+      if (record.sentStages.indexOf(stage.key) !== -1) {
+        GoombaBot.storage.write("abyss_alerted_stages", record);
+        return null;
+      }
+
+      // 이 단계보다 여유 있는(ms가 큰) 단계들은 시점이 이미 지났으므로 함께 '보냄' 처리한다.
+      // (예: 14분 남은 상태에서 처음 체크 → 30분 단계는 건너뛰고 15분 단계만 보낸다)
+      for (var p = 0; p < stageIndex; p++) {
+        if (record.sentStages.indexOf(ABYSS_STAGES[p].key) === -1) record.sentStages.push(ABYSS_STAGES[p].key);
+      }
+      record.sentStages.push(stage.key);
+      GoombaBot.storage.write("abyss_alerted_stages", record);
+      return stage.message(target);
     },
     rooms: function () { return GoombaBotConfig.alertRooms || []; }
   });
@@ -1592,6 +1631,8 @@ GoombaBot.provider = GoombaBot.provider || {};
       for (var i = 0; i < pending.length; i++) {
         var p = pending[i];
         if (now >= p.alertAt) {
+          // ⚠️ 2026-12-31-s3-v2.3.2 - 해당 회차 시각이 이미 지났으면 뒷북 알림을 보내지 않고 조용히 버린다.
+          if (p.forOccurrence && now >= p.forOccurrence) continue;
           try {
             GoombaBot.bot.send(p.room, "\uD83E\uDE9D 어구 알림!\n요청하신 대로 다음 생성 " + p.minutesBefore + "분 전입니다.\n\uD83D\uDD52 예정 시간 : " + formatTimeOnly(p.forOccurrence));
           } catch (sendError) {
@@ -1614,7 +1655,7 @@ GoombaBot.provider = GoombaBot.provider || {};
   function applyAbyssBaseTime(ms) {
     GoombaBot.storage.write(ABYSS_BASE_KEY, ms);
     var now = Date.now();
-    var next = computeNextAbyssOccurrence(ms, now);
+    var next = computeNextFutureOccurrence(ms, now, null);
     GoombaBot.storage.write("abyss_alerted_stages", { forOccurrence: next, sentStages: buildAlreadyPassedStages(next, now) });
   }
 
@@ -4143,6 +4184,22 @@ GoombaBot.provider = GoombaBot.provider || {};
     }
   }
 
+  // ⚠️ 2026-12-31-s3-v2.3.2 - 한 회차에 새 글이 3건 이상 몰리면(미러 지연 등으로 밀린
+  // 공지가 한꺼번에 도착) 1건씩 연달아 보내 도배가 되던 문제 → 요약 1건으로 묶어 발송한다.
+  // 1~2건일 때는 기존 메시지 양식을 그대로 쓴다.
+  var GROUP_THRESHOLD = 3;
+
+  /** 여러 건을 헤더 + 번호/제목/링크 목록의 묶음 요약 메시지 1개로 만든다(카톡에서 읽기 좋게 간결하게) */
+  function buildGroupedMessage(headerLine, items) {
+    var lines = [headerLine, ""];
+    for (var i = 0; i < items.length; i++) {
+      if (i > 0) lines.push("");
+      lines.push((i + 1) + ". " + items[i].title);
+      lines.push("\uD83D\uDD17 " + items[i].url);
+    }
+    return lines.join("\n");
+  }
+
   /**
    * 공지 목록 처리 - 새 글/점검 시작·긴급점검/점검 종료/점검 연장을 전부 여기서 판단한다.
    * ⚠️ 요청 반영 - 각 글마다 {제목, 상태(일반/점검시작/점검종료), 종료시각, 마지막확인시각}을
@@ -4151,6 +4208,7 @@ GoombaBot.provider = GoombaBot.provider || {};
    * 알림이 중복 발송되지 않는다(요청 2번 - 중복 알림 방지).
    */
   function processNoticeList(items, seenMap, nowTs) {
+    var newGeneralNotices = []; // 이번 회차에 새로 잡힌 일반 공지(점검 제외) - 묶음 발송 판단용
     for (var i = 0; i < items.length; i++) {
       var item = items[i];
       var prev = seenMap[item.id];
@@ -4171,11 +4229,9 @@ GoombaBot.provider = GoombaBot.provider || {};
           lines.push("", item.url);
           broadcast(N.roomsWanting("점검"), lines.join("\n"));
         } else if (status === "일반") {
-          broadcast(N.roomsWanting("공지"), [
-            "\uD83D\uDEA8 새 공지사항 발견!", "",
-            "\uD83D\uDCDD " + item.title, "",
-            "\uD83D\uDD17 " + item.url
-          ].join("\n"));
+          // ⚠️ 2026-12-31-s3-v2.3.2 - 바로 보내지 않고 모아 두었다가, 이번 회차에 3건 이상이면
+          // 묶음 1건으로, 1~2건이면 기존 양식 그대로 보낸다. (점검 알림은 위에서 기존대로 즉시 별도 발송)
+          newGeneralNotices.push(item);
         }
         // status === "점검종료"인 글이 "신규"로 잡히는 경우(예: 봇 다운 중에 시작→종료가
         // 한번에 지나간 경우)는 이미 지나간 점검이라 알림 없이 조용히 기록만 한다.
@@ -4199,16 +4255,41 @@ GoombaBot.provider = GoombaBot.provider || {};
       // 그 외의 사소한 제목 수정(오타 정정 등)은 알림 스팸을 막기 위해 조용히 넘어간다
       seenMap[item.id] = { title: item.title, status: status, endTime: endTime, lastCheckedAt: nowTs };
     }
+
+    // 이번 회차에 새로 잡힌 일반 공지 발송 - 3건 이상은 묶음 1건, 1~2건은 기존과 동일하게 개별 발송
+    if (newGeneralNotices.length >= GROUP_THRESHOLD) {
+      broadcast(N.roomsWanting("공지"), buildGroupedMessage(
+        "\uD83D\uDEA8 새 공지사항 " + newGeneralNotices.length + "건 발견!", newGeneralNotices));
+    } else {
+      for (var g = 0; g < newGeneralNotices.length; g++) {
+        broadcast(N.roomsWanting("공지"), [
+          "\uD83D\uDEA8 새 공지사항 발견!", "",
+          "\uD83D\uDCDD " + newGeneralNotices[g].title, "",
+          "\uD83D\uDD17 " + newGeneralNotices[g].url
+        ].join("\n"));
+      }
+    }
   }
 
-  /** 이벤트/업데이트는 새 글만 있으면 그대로 알린다(제목 수정 추적 불필요) */
+  /** 이벤트/업데이트는 새 글만 있으면 알린다(제목 수정 추적 불필요).
+   * ⚠️ 2026-12-31-s3-v2.3.2 - 한 회차에 새 글이 3건 이상이면 1건씩 연달아 보내지 않고
+   * 묶음 요약 1건으로 보낸다(1~2건은 기존 양식 그대로). 모든 항목은 seenMap에 기록한다. */
   function processSimpleList(items, seenMap, roomSettingKey, headerLine) {
     var nowTs = Date.now();
+    var fresh = [];
     for (var i = 0; i < items.length; i++) {
       var item = items[i];
       if (seenMap[item.id]) { seenMap[item.id].lastCheckedAt = nowTs; continue; }
-      broadcast(N.roomsWanting(roomSettingKey), [headerLine, "", item.title, "", item.url].join("\n"));
+      fresh.push(item);
       seenMap[item.id] = { title: item.title, lastCheckedAt: nowTs };
+    }
+    if (fresh.length === 0) return;
+    if (fresh.length >= GROUP_THRESHOLD) {
+      broadcast(N.roomsWanting(roomSettingKey), buildGroupedMessage(headerLine + " " + fresh.length + "건", fresh));
+      return;
+    }
+    for (var j = 0; j < fresh.length; j++) {
+      broadcast(N.roomsWanting(roomSettingKey), [headerLine, "", fresh[j].title, "", fresh[j].url].join("\n"));
     }
   }
 
@@ -7422,7 +7503,7 @@ var GoombaBotConfig = {
 
   // ⚠️ 매 빌드마다 Claude가 이 값을 새로 바꾼다 - "!버전"으로 확인해서, 실제
   // GitHub에 올라간 코드가 지금 이야기 중인 최신 코드가 맞는지 확실히 구분하기 위함.
-  buildVersion: "2026-12-30-s3-v2.3.1",
+  buildVersion: "2027-01-01-s3-v2.3.2",
 
   // ⚠️ 사용자가 확인한 API들이 전부 "/d/api/v1/..." 형태라, 이전 프로젝트에서 확인된
   // mabimobi.life와 같은 사이트로 보고 이 베이스 URL을 사용합니다. 다르다면 이 값만 고치면
