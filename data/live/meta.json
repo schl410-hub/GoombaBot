@@ -1,7 +1,7 @@
 {
   "schema": "goombabot-api-mirror-v1",
   "source": "https://mabimobi.life/d/api/v1",
-  "updatedAt": "2026-12-31T22:52:13Z",
+  "updatedAt": "2026-12-31T23:07:12Z",
   "endpoints": {
     "runes": {
       "file": "runes.json",
@@ -98,8 +98,8 @@
       "path": "/market/prices",
       "status": "ok",
       "httpStatus": 200,
-      "bytes": 764206,
-      "updatedAt": "2026-12-31T22:52:13Z",
+      "bytes": 764146,
+      "updatedAt": "2026-12-31T23:07:12Z",
       "count": 3576
     }
   }
