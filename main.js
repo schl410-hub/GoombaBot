@@ -159,6 +159,8 @@ GoombaBot.registerCommand("HTTP진단", {
         var extra = rr.ok ? ("(" + rr.arrayCount + "건" + route + ")") : ("(" + rr.stage + (rr.statusCode ? " " + rr.statusCode : "") + ")");
         out.push("[" + (i + 1) + "] " + icon + " " + targets[i].label + " " + extra);
       }
+      // ⚠️ 2027-01-02-s3-v2.3.3 - 자체 백그라운드 타이머 상태 한 줄 추가(위 [1]~[11] 상태 라인은 그대로).
+      out.push(GoombaBot._bgTimerStatusLine ? GoombaBot._bgTimerStatusLine() : "배경타이머: 정보 없음");
       chat.reply(out.join("\n"));
     }
   });
@@ -284,7 +286,8 @@ GoombaBot.registerCommand("HTTP진단", {
     category: "기본", summary: "지금 실행 중인 코드 버전 확인", usage: ["!버전"],
     detail: { title: F.emoji.admin + " 버전", examples: ["!버전"], features: ["GitHub에 올린 코드가 실제로 반영됐는지 확인할 때 사용"] },
     execute: function (chat) {
-      chat.reply(F.emoji.admin + " 코드 버전: " + GoombaBotConfig.buildVersion);
+      chat.reply(F.emoji.admin + " 코드 버전: " + GoombaBotConfig.buildVersion +
+        "\n" + (GoombaBot._bgTimerStatusLine ? GoombaBot._bgTimerStatusLine() : "배경타이머: 정보 없음"));
     }
   });
 
@@ -316,15 +319,21 @@ GoombaBot.registerCommand("HTTP진단", {
       var sinceLastTick = td.lastAt ? Math.round((now - td.lastAt) / 1000) : null;
 
       var lines = [];
+      var bgStatusLine = GoombaBot._bgTimerStatusLine ? GoombaBot._bgTimerStatusLine() : "배경타이머: 정보 없음";
+      var bgOn = bgStatusLine.indexOf("배경타이머: ON") === 0;
       lines.push(F.field("등록된 모니터 수", GoombaBot.monitors.length + "개"));
+      lines.push(F.field("배경 타이머", bgStatusLine));
       lines.push(F.field("틱 누적 횟수(이번 실행 기준)", td.count + "회"));
       if (td.lastAt) {
+        // ⚠️ 2027-01-02-s3-v2.3.3 - 자체 배경 타이머가 60초마다 dispatchTick 을 부르므로
+        // 배경 타이머 ON 일 때는 다음 틱까지 최대 60초+여유를 정상으로 본다.
+        var tickHealthyLimit = bgOn ? 75 : 5;
         lines.push(F.field("마지막 틱", sinceLastTick + "초 전 (" + formatDT(td.lastAt) + ")"));
-        lines.push(F.field("판정", sinceLastTick <= 5
-          ? (F.emoji.green + " 정상 작동중")
+        lines.push(F.field("판정", sinceLastTick <= tickHealthyLimit
+          ? (F.emoji.green + " 정상 작동중" + (bgOn ? " (배경타이머 60초 주기)" : ""))
           : (F.emoji.red + " " + sinceLastTick + "초째 멈춤 - Event.TICK이 안 도는 것으로 보임(기기 배터리 최적화/백그라운드 제한 확인 필요)")));
       } else {
-        lines.push(F.field("판정", F.emoji.red + " 틱이 이번 실행에서 한 번도 기록되지 않음 - Event.TICK이 전혀 안 도는 것으로 보임"));
+        lines.push(F.field("판정", F.emoji.red + " 틱이 이번 실행에서 한 번도 기록되지 않음" + (bgOn ? " - 배경 타이머 첫 틱(로드 20초 뒤)을 기다리는 중일 수 있음" : " - Event.TICK이 전혀 안 도는 것으로 보임")));
       }
 
       lines.push("", "🕳 어구 저장 상태");
@@ -2951,22 +2960,66 @@ GoombaBot.registerMonitor = function (name, handler) {
   GoombaBot.monitors.push(handler);
 };
 
+// ⚠️ 2027-01-02-s3-v2.3.3 - 자체 백그라운드 타이머(60초마다 dispatchTick 호출)와
+// Event.COMMAND(누군가 !명령어를 칠 때 호출)가 같은 순간에 겹치거나, 네트워크 조회가
+// 오래 걸려 이전 tick이 아직 끝나지 않은 채 다음 tick이 들어오면 같은 알림이 두 번 나갈
+// 수 있다. 재진입 락으로 겹침을 막고, 락이 3분 넘게 남아 있으면(스레드가 도중에 끊긴 경우)
+// 자동으로 강제 해제한다. 반환값: 실제로 실행했으면 true, 락에 막혀 건너뛰었으면 false.
+var TICK_LOCK_STALE_MS = 3 * 60 * 1000;
+GoombaBot._tickLock = { running: false, since: 0, token: 0, skipped: 0, stale: 0, runs: 0, lastStartedAt: 0, lastFinishedAt: 0 };
+
 GoombaBot.dispatchTick = function () {
+  var lock = GoombaBot._tickLock;
   var now = Date.now();
-  for (var i = 0; i < GoombaBot.monitors.length; i++) {
-    var monitor = GoombaBot.monitors[i];
-    var interval = monitor.intervalMs || 60000;
-    if (now - monitor._lastRunAt < interval) continue;
-    monitor._lastRunAt = now;
-    try {
-      var message = monitor.check();
-      if (!message) continue;
-      var rooms = typeof monitor.rooms === "function" ? monitor.rooms() : [];
-      for (var r = 0; r < rooms.length; r++) GoombaBot.bot.send(rooms[r], message);
-    } catch (e) {
-      GoombaBot.log("모니터 실행 중 오류 (" + monitor._name + "): " + e);
+  if (lock.running) {
+    if (now - lock.since < TICK_LOCK_STALE_MS) {
+      lock.skipped++;
+      return false;
     }
+    lock.stale++;
+    GoombaBot.log("dispatchTick 재진입 락이 3분을 넘겨 강제 해제합니다 (since=" + lock.since + ", now=" + now + ")");
   }
+  lock.token = (lock.token || 0) + 1;
+  var myToken = lock.token;
+  lock.running = true;
+  lock.since = now;
+  lock.lastStartedAt = now;
+  lock.runs++;
+  try {
+    // ⚠️ 2027-01-02-s3-v2.3.3 - 백그라운드 스레드에서 처음 실행될 때를 대비해 bot 참조가 비어
+    // 있으면 BotManager 전역에서 다시 잡는다(로더 모드에서도 bot.send가 조용히 실패하지 않게).
+    if (!GoombaBot.bot) {
+      try {
+        if (typeof BotManager !== "undefined" && BotManager && typeof BotManager.getCurrentBot === "function") {
+          GoombaBot.bot = BotManager.getCurrentBot();
+        }
+      } catch (eBot) { GoombaBot.log("dispatchTick bot 재연결 실패: " + eBot); }
+    }
+    for (var i = 0; i < GoombaBot.monitors.length; i++) {
+      var monitor = GoombaBot.monitors[i];
+      var interval = monitor.intervalMs || 60000;
+      if (now - monitor._lastRunAt < interval) continue;
+      monitor._lastRunAt = now;
+      try {
+        var message = monitor.check();
+        if (!message) continue;
+        var rooms = typeof monitor.rooms === "function" ? monitor.rooms() : [];
+        for (var r = 0; r < rooms.length; r++) {
+          if (!GoombaBot.bot || typeof GoombaBot.bot.send !== "function") {
+            GoombaBot.log("모니터 알림 전송 실패(" + monitor._name + "): bot이 아직 연결되지 않았습니다");
+            break;
+          }
+          GoombaBot.bot.send(rooms[r], message);
+        }
+      } catch (e) {
+        GoombaBot.log("모니터 실행 중 오류 (" + monitor._name + "): " + e);
+      }
+    }
+  } finally {
+    if (lock.token === myToken) { lock.running = false; lock.since = 0; }
+    lock.lastFinishedAt = Date.now();
+  }
+  return true;
 };
 
 /**
@@ -7503,7 +7556,7 @@ var GoombaBotConfig = {
 
   // ⚠️ 매 빌드마다 Claude가 이 값을 새로 바꾼다 - "!버전"으로 확인해서, 실제
   // GitHub에 올라간 코드가 지금 이야기 중인 최신 코드가 맞는지 확실히 구분하기 위함.
-  buildVersion: "2027-01-01-s3-v2.3.2",
+  buildVersion: "2027-01-02-s3-v2.3.3",
 
   // ⚠️ 사용자가 확인한 API들이 전부 "/d/api/v1/..." 형태라, 이전 프로젝트에서 확인된
   // mabimobi.life와 같은 사이트로 보고 이 베이스 URL을 사용합니다. 다르다면 이 값만 고치면
@@ -13260,6 +13313,196 @@ if (typeof GoombaBotRuntime !== "undefined") {
     "개, 모니터 " + GoombaBot.monitors.length + "개 등록됨 (prefix: " + GoombaBotConfig.commandPrefix + ")"
   );
 }
+
+// ===== 자체 백그라운드 타이머 (2027-01-02-s3-v2.3.3) =================================
+// ⚠️ 실기기(메신저봇R)에서 Event.TICK 이 전혀 돌지 않아, 누군가 "!명령어"를 칠 때(Event.COMMAND)
+// 만 dispatchTick 이 실행됐다 → 그 사이에 쌓인 공지·점검·어구 알림이 다음 명령어 입력 순간
+// 한꺼번에 쏟아졌다(2027-01-02 18:49 길드방 신고: !시세 냥무기 입력 직후 신년 공지·이벤트
+// 2건이 뒤늦게 도착).
+// 수아 님 조건("자동 업데이트 구조만 유지")에 맞춰 loader.js 는 건드리지 않고, main.js 가
+// 로드될 때마다 Java 데몬 스레드(java.util.Timer)를 하나 띄워 60초마다 dispatchTick() 을
+// 직접 호출한다.
+// · !로더업데이트 로 main.js 가 다시 로드되면 이전 타이머를 먼저 cancel() 하고 세대 번호
+//   (_bgTimerGen)를 올려서 구 타이머/스레드가 절대 남아 돌지 않게 한다(중복 알림 방지).
+// · Timer 가 실패하면 java.lang.Thread + sleep(1초씩) 폴백.
+// · 모든 예외는 try/catch 로 삼켜 타이머 스레드가 한 번의 오류로 죽지 않게 한다.
+(function () {
+  var BG_TIMER_NAME = "GoombaBotBgTick";
+  var BG_INITIAL_DELAY_MS = 20000; // 로드 후 20초 뒤 첫 틱(15~30초 범위)
+  var BG_INTERVAL_MS = 60000;      // 이후 60초마다
+  var BG_THREAD_SLICE_MS = 1000;   // 폴백 스레드는 1초씩 자다가 세대 번호를 확인한다
+
+  var host = (typeof GoombaBotRuntime !== "undefined" && GoombaBotRuntime) ? GoombaBotRuntime : GoombaBot;
+
+  // 1) 이전 로드에서 남은 타이머가 있으면 먼저 안전하게 취소한다(중복 실행 방지).
+  try {
+    var prev = host._bgTimer;
+    if (prev) {
+      if (prev.task && typeof prev.task.cancel === "function") { try { prev.task.cancel(); } catch (eTc) {} }
+      if (prev.timer && typeof prev.timer.cancel === "function") { try { prev.timer.cancel(); } catch (eTl) {} }
+      if (prev.timer && typeof prev.timer.purge === "function") { try { prev.timer.purge(); } catch (eTp) {} }
+      if (prev.thread && typeof prev.thread.interrupt === "function") { try { prev.thread.interrupt(); } catch (eTi) {} }
+    }
+  } catch (eCancelPrev) {
+    try { GoombaBot.log("이전 배경타이머 정리 중 오류: " + eCancelPrev); } catch (ignoreCancel) {}
+  }
+  var myGen = (host._bgTimerGen || 0) + 1;
+  host._bgTimerGen = myGen;
+  host._bgTimer = null;
+
+  var state = {
+    gen: myGen,
+    mode: "none",       // "timer" | "thread" | "none"
+    running: false,
+    intervalMs: BG_INTERVAL_MS,
+    initialDelayMs: BG_INITIAL_DELAY_MS,
+    startedAt: Date.now(),
+    tick: 0,            // 타이머가 dispatchTick 을 호출한 횟수
+    skipped: 0,         // dispatchTick 이 재진입 락에 막혀 건너뛴 횟수
+    lastAt: 0,          // 마지막으로 dispatchTick 을 부른 시각
+    lastOkAt: 0,
+    lastError: null,
+    errCount: 0
+  };
+  host._bgTimerState = state;
+  GoombaBot._bgTimerState = state;
+
+  function bgIsCurrentGen() { return host._bgTimerGen === myGen; }
+
+  function bgLog(msg) {
+    try { GoombaBot.log("[배경타이머] " + msg); } catch (eLog) {}
+  }
+
+  /** 다른 스레드(Timer 스레드)에서 JS 함수를 부를 때 Rhino Context 가 없으면
+   *  "No Context associated with current Thread" 로 실패할 수 있어, Context 가 있으면
+   *  잠깐 enter 해서 부르고 반드시 exit 한다(Context 클래스가 없으면 그냥 부른다). */
+  function bgCallWithContext(fn) {
+    var entered = false;
+    try {
+      if (typeof Packages !== "undefined" && Packages && Packages.org && Packages.org.mozilla &&
+          Packages.org.mozilla.javascript && Packages.org.mozilla.javascript.Context) {
+        Packages.org.mozilla.javascript.Context.enter();
+        entered = true;
+      }
+    } catch (eEnter) { entered = false; }
+    try {
+      return fn();
+    } finally {
+      if (entered) { try { Packages.org.mozilla.javascript.Context.exit(); } catch (eExit) {} }
+    }
+  }
+
+  /** 타이머/스레드가 60초마다 부르는 실제 틱. 구 세대면 아무것도 하지 않는다. */
+  function bgRunTick() {
+    if (!bgIsCurrentGen()) return false;
+    state.tick++;
+    state.lastAt = Date.now();
+    try {
+      var fn = null;
+      if (typeof GoombaBotRuntime !== "undefined" && GoombaBotRuntime && typeof GoombaBotRuntime.dispatchTick === "function") {
+        fn = GoombaBotRuntime.dispatchTick;
+      } else if (typeof GoombaBot.dispatchTick === "function") {
+        fn = GoombaBot.dispatchTick;
+      }
+      if (!fn) throw new Error("dispatchTick 을 찾지 못했습니다");
+      var didRun = bgCallWithContext(function () { return fn(); });
+      if (didRun === false) state.skipped++;
+      state.lastOkAt = Date.now();
+      state.lastError = null;
+      return true;
+    } catch (eTick) {
+      state.errCount++;
+      state.lastError = "tick 오류: " + eTick;
+      bgLog("틱 실행 중 오류(타이머는 계속 돕니다): " + eTick);
+      return false;
+    }
+  }
+
+  /** 진단용 한 줄(!버전 / !진단 / !틱진단에서 사용) */
+  GoombaBot._bgTimerStatusLine = function () {
+    var s = GoombaBot._bgTimerState || host._bgTimerState;
+    if (!s) return "배경타이머: 정보 없음";
+    if (!s.running || s.mode === "none") {
+      return "배경타이머: OFF (" + (s.lastError ? String(s.lastError).substring(0, 120) : "시작 안 됨") + ")";
+    }
+    var lastDesc = s.lastAt ? (Math.max(0, Math.round((Date.now() - s.lastAt) / 1000)) + "초 전") : "아직 없음";
+    return "배경타이머: ON (" + Math.round(s.intervalMs / 1000) + "s, tick=" + s.tick + ", last=" + lastDesc +
+      (s.errCount ? ", err=" + s.errCount : "") + ")";
+  };
+
+  function bgStartTimer() {
+    var timer = new Packages.java.util.Timer(BG_TIMER_NAME, true); // daemon 스레드
+    var task = new Packages.java.util.TimerTask({
+      run: function () {
+        try {
+          bgRunTick();
+        } catch (eRun) {
+          try { state.errCount++; state.lastError = "타이머 태스크 오류: " + eRun; } catch (ignoreRunError) {}
+        }
+      }
+    });
+    timer.schedule(task, BG_INITIAL_DELAY_MS, BG_INTERVAL_MS);
+    host._bgTimer = { type: "timer", timer: timer, task: task, gen: myGen };
+    state.mode = "timer";
+    state.running = true;
+    bgLog("ON (java.util.Timer, 첫 틱 " + Math.round(BG_INITIAL_DELAY_MS / 1000) + "초 뒤, 이후 " + Math.round(BG_INTERVAL_MS / 1000) + "초마다)");
+  }
+
+  function bgStartThread() {
+    var runnable = new Packages.java.lang.Runnable({
+      run: function () {
+        try {
+          var waited = 0;
+          while (waited < BG_INITIAL_DELAY_MS) {
+            if (!bgIsCurrentGen()) return;
+            Packages.java.lang.Thread.sleep(BG_THREAD_SLICE_MS);
+            waited += BG_THREAD_SLICE_MS;
+          }
+          while (bgIsCurrentGen()) {
+            bgRunTick();
+            var slept = 0;
+            while (slept < BG_INTERVAL_MS && bgIsCurrentGen()) {
+              Packages.java.lang.Thread.sleep(BG_THREAD_SLICE_MS);
+              slept += BG_THREAD_SLICE_MS;
+            }
+          }
+        } catch (eThread) {
+          try {
+            if (bgIsCurrentGen()) {
+              state.errCount++;
+              state.lastError = "폴백 스레드 오류: " + eThread;
+              bgLog("폴백 스레드 오류: " + eThread);
+            }
+          } catch (ignoreThreadError) {}
+        }
+      }
+    });
+    var thread = new Packages.java.lang.Thread(runnable);
+    try { thread.setDaemon(true); } catch (eDaemon) {}
+    try { thread.setName(BG_TIMER_NAME); } catch (eName) {}
+    thread.start();
+    host._bgTimer = { type: "thread", thread: thread, gen: myGen };
+    state.mode = "thread";
+    state.running = true;
+    bgLog("ON (Thread 폴백, 첫 틱 " + Math.round(BG_INITIAL_DELAY_MS / 1000) + "초 뒤, 이후 " + Math.round(BG_INTERVAL_MS / 1000) + "초마다)");
+  }
+
+  try {
+    bgStartTimer();
+  } catch (eTimer) {
+    state.lastError = "Timer 실패: " + eTimer;
+    bgLog("java.util.Timer 시작 실패 → Thread 폴백 시도: " + eTimer);
+    try {
+      bgStartThread();
+    } catch (eThreadFallback) {
+      state.mode = "none";
+      state.running = false;
+      state.errCount++;
+      state.lastError = "타이머 시작 실패: " + eThreadFallback;
+      bgLog("Thread 폴백도 실패: " + eThreadFallback);
+    }
+  }
+})();
 
 
 
