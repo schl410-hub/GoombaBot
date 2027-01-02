@@ -1,7 +1,7 @@
 {
   "schema": "goombabot-api-mirror-v1",
   "source": "https://mabimobi.life/d/api/v1",
-  "updatedAt": "2027-01-02T08:52:14Z",
+  "updatedAt": "2027-01-02T09:07:13Z",
   "endpoints": {
     "runes": {
       "file": "runes.json",
@@ -90,7 +90,7 @@
       "status": "ok",
       "httpStatus": 200,
       "bytes": 31982,
-      "updatedAt": "2027-01-02T08:52:14Z",
+      "updatedAt": "2027-01-02T09:07:13Z",
       "count": 51
     },
     "marketPrices": {
@@ -98,9 +98,9 @@
       "path": "/market/prices",
       "status": "ok",
       "httpStatus": 200,
-      "bytes": 769233,
-      "updatedAt": "2027-01-02T08:52:14Z",
-      "count": 3582
+      "bytes": 769592,
+      "updatedAt": "2027-01-02T09:07:13Z",
+      "count": 3583
     }
   }
 }
